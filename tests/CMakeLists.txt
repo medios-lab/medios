@@ -1257,6 +1257,8 @@ target_link_libraries(sim_external_consumable
   PRIVATE medios-test-helpers-impl GTest::gmock GTest::gtest)
 target_include_directories(sim_external_consumable
   PRIVATE ${CMAKE_BINARY_DIR}/include)
+target_compile_definitions(sim_external_consumable
+  PRIVATE MEDIOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 gtest_discover_tests(sim_external_consumable
   DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
   PROPERTIES TIMEOUT 600 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")
