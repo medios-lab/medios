@@ -1247,3 +1247,16 @@ target_include_directories(test_ports_resource
 gtest_discover_tests(test_ports_resource
   DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
   PROPERTIES TIMEOUT 300 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")
+
+# --- External consumable resource pool simulation (Sim A PoC) ---
+add_executable(sim_external_consumable
+  sim_external_consumable.cpp
+  main.cpp
+)
+target_link_libraries(sim_external_consumable
+  PRIVATE medios-test-helpers-impl GTest::gmock GTest::gtest)
+target_include_directories(sim_external_consumable
+  PRIVATE ${CMAKE_BINARY_DIR}/include)
+gtest_discover_tests(sim_external_consumable
+  DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
+  PROPERTIES TIMEOUT 600 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")
