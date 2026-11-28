@@ -29,6 +29,8 @@ message ResourceProvider {
   required ResourceProviderID id = 1;
   optional string type = 2;
   optional string name = 3;
+  optional ResourceProviderInfo.ExternalInfo.Lifecycle external_lifecycle = 4;
+  optional bool requires_node_publish = 5;
 }
 
 

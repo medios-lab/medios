@@ -1262,3 +1262,18 @@ target_compile_definitions(sim_external_consumable
 gtest_discover_tests(sim_external_consumable
   DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
   PROPERTIES TIMEOUT 600 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")
+
+# --- External resource provider Sim B validation (Phase 2A & 2B) ---
+add_executable(test_external_resource_provider_sim
+  external_resource_provider_sim_tests.cpp
+  main.cpp
+)
+target_link_libraries(test_external_resource_provider_sim
+  PRIVATE medios-test-helpers-impl GTest::gmock GTest::gtest)
+target_include_directories(test_external_resource_provider_sim
+  PRIVATE ${CMAKE_BINARY_DIR}/include)
+target_compile_definitions(test_external_resource_provider_sim
+  PRIVATE MEDIOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+gtest_discover_tests(test_external_resource_provider_sim
+  DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
+  PROPERTIES TIMEOUT 600 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")

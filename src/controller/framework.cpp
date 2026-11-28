@@ -188,7 +188,10 @@ void Framework::addTask(Task* task)
     // Conversion is safe, as resources have already passed validation.
     const Resources resources = task->resources();
     totalUsedResources += resources;
-    usedResources[task->node_id()] += resources;
+    const Resources nodeResources = controller->filterNodeResources(resources);
+    if (!nodeResources.empty()) {
+      usedResources[task->node_id()] += nodeResources;
+    }
 
     // It's possible that we're not tracking the task's role for
     // this framework if the role is absent from the framework's
@@ -220,9 +223,13 @@ void Framework::recoverResources(Task* task)
     << " of framework " << task->framework_id();
 
   totalUsedResources -= task->resources();
-  usedResources[task->node_id()] -= task->resources();
-  if (usedResources[task->node_id()].empty()) {
-    usedResources.erase(task->node_id());
+  const Resources nodeResources =
+    controller->filterNodeResources(task->resources());
+  if (!nodeResources.empty()) {
+    usedResources[task->node_id()] -= nodeResources;
+    if (usedResources[task->node_id()].empty()) {
+      usedResources.erase(task->node_id());
+    }
   }
 
   // If we are no longer subscribed to the role to which these resources are
@@ -294,7 +301,9 @@ void Framework::addOffer(Offer* offer)
   CHECK(!offers.contains(offer)) << "Duplicate offer " << offer->id();
   offers.insert(offer);
   totalOfferedResources += offer->resources();
-  offeredResources[offer->node_id()] += offer->resources();
+  if (offer->has_node_id()) {
+    offeredResources[offer->node_id()] += offer->resources();
+  }
 }
 
 
@@ -304,9 +313,11 @@ void Framework::removeOffer(Offer* offer)
     << "Unknown offer " << offer->id();
 
   totalOfferedResources -= offer->resources();
-  offeredResources[offer->node_id()] -= offer->resources();
-  if (offeredResources[offer->node_id()].empty()) {
-    offeredResources.erase(offer->node_id());
+  if (offer->has_node_id()) {
+    offeredResources[offer->node_id()] -= offer->resources();
+    if (offeredResources[offer->node_id()].empty()) {
+      offeredResources.erase(offer->node_id());
+    }
   }
 
   offers.erase(offer);
@@ -439,13 +450,10 @@ void Framework::addOperation(Operation* operation)
       protobuf::getConsumedResources(operation->info());
     CHECK_SOME(consumed);
 
-    CHECK(operation->has_node_id())
-      << "External resource provider is not supported yet";
-
-    const NodeID& nodeId = operation->node_id();
-
     totalUsedResources += consumed.get();
-    usedResources[nodeId] += consumed.get();
+    if (operation->has_node_id()) {
+      usedResources[operation->node_id()] += consumed.get();
+    }
 
     // It's possible that we're not tracking the role from the
     // resources in the operation for this framework if the role is
@@ -478,11 +486,6 @@ Option<Operation*> Framework::getOperation(const OperationID& id)
 
 void Framework::recoverResources(Operation* operation)
 {
-  CHECK(operation->has_node_id())
-    << "External resource provider is not supported yet";
-
-  const NodeID& nodeId = operation->node_id();
-
   if (protobuf::isSpeculativeOperation(operation->info())) {
     return;
   }
@@ -494,14 +497,19 @@ void Framework::recoverResources(Operation* operation)
     << "Tried to recover resources " << consumed.get()
     << " which do not seem used";
 
-  CHECK(usedResources[nodeId].contains(consumed.get()))
-    << "Tried to recover resources " << consumed.get() << " of node "
-    << nodeId << " which do not seem used";
-
   totalUsedResources -= consumed.get();
-  usedResources[nodeId] -= consumed.get();
-  if (usedResources[nodeId].empty()) {
-    usedResources.erase(nodeId);
+
+  if (operation->has_node_id()) {
+    const NodeID& nodeId = operation->node_id();
+
+    CHECK(usedResources[nodeId].contains(consumed.get()))
+      << "Tried to recover resources " << consumed.get() << " of node "
+      << nodeId << " which do not seem used";
+
+    usedResources[nodeId] -= consumed.get();
+    if (usedResources[nodeId].empty()) {
+      usedResources.erase(nodeId);
+    }
   }
 
   // If we are no longer subscribed to the role to which these

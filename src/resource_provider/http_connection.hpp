@@ -139,7 +139,12 @@ public:
                        {"Content-Type", stringify(contentType)}};
 
     if (token.isSome()) {
-      request.headers["Authorization"] = "Bearer " + token.get();
+      if (strings::startsWith(token.get(), "Basic ") ||
+          strings::startsWith(token.get(), "Bearer ")) {
+        request.headers["Authorization"] = token.get();
+      } else {
+        request.headers["Authorization"] = "Bearer " + token.get();
+      }
     }
 
     process::Future<process::http::Response> response;

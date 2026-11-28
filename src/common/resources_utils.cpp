@@ -129,6 +129,8 @@ Try<vector<TResourceConversion>> getResourceConversions(
     case TOperation::LAUNCH_GROUP:
     case TOperation::CREATE_DISK:
     case TOperation::DESTROY_DISK:
+    case TOperation::RESERVE_CONSUMABLE:
+    case TOperation::RELEASE_CONSUMABLE:
       return Error("Operation not supported");
 
     case TOperation::RESERVE: {
@@ -341,6 +343,12 @@ Result<ResourceProviderID> getResourceProviderId(
       break;
     case Offer::Operation::DESTROY_DISK:
       resource = operation.destroy_disk().source();
+      break;
+    case Offer::Operation::RESERVE_CONSUMABLE:
+      resource = operation.reserve_consumable().resource();
+      break;
+    case Offer::Operation::RELEASE_CONSUMABLE:
+      resource = operation.release_consumable().resource();
       break;
     case Offer::Operation::UNKNOWN:
       return Error("Unknown offer operation");
@@ -853,6 +861,58 @@ Option<Error> validateAndUpgradeResources(Offer::Operation* operation)
 
       if (error.isSome()) {
         return error;
+      }
+
+      break;
+    }
+    case Offer::Operation::RESERVE_CONSUMABLE: {
+      if (!operation->has_reserve_consumable()) {
+        return Error(
+            "A RESERVE_CONSUMABLE offer operation must have"
+            " the Offer.Operation.reserve_consumable field set.");
+      }
+
+      Option<Error> error =
+        Resources::validate(operation->reserve_consumable().resource());
+
+      if (error.isSome()) {
+        return error;
+      }
+
+      if (!operation->reserve_consumable().resource().has_provider_id()) {
+        return Error(
+            "A RESERVE_CONSUMABLE operation resource must have provider_id set");
+      }
+
+      if (operation->reserve_consumable().claim_id().empty()) {
+        return Error(
+            "A RESERVE_CONSUMABLE operation must have non-empty claim_id");
+      }
+
+      break;
+    }
+    case Offer::Operation::RELEASE_CONSUMABLE: {
+      if (!operation->has_release_consumable()) {
+        return Error(
+            "A RELEASE_CONSUMABLE offer operation must have"
+            " the Offer.Operation.release_consumable field set.");
+      }
+
+      Option<Error> error =
+        Resources::validate(operation->release_consumable().resource());
+
+      if (error.isSome()) {
+        return error;
+      }
+
+      if (!operation->release_consumable().resource().has_provider_id()) {
+        return Error(
+            "A RELEASE_CONSUMABLE operation resource must have provider_id set");
+      }
+
+      if (operation->release_consumable().claim_id().empty()) {
+        return Error(
+            "A RELEASE_CONSUMABLE operation must have non-empty claim_id");
       }
 
       break;

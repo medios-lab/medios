@@ -234,7 +234,7 @@ void Node::addTask(Task* task)
     << " added in TASK_UNREACHABLE state";
 
   if (!protobuf::isTerminalState(task->state())) {
-    usedResources[frameworkId] += resources;
+    usedResources[frameworkId] += controller->filterNodeResources(resources);
   }
 }
 
@@ -252,7 +252,8 @@ void Node::recoverResources(Task* task)
   CHECK(tasks.at(frameworkId).contains(taskId))
     << "Unknown task " << taskId << " of framework " << frameworkId;
 
-  usedResources[frameworkId] -= task->resources();
+  usedResources[frameworkId] -=
+    controller->filterNodeResources(task->resources());
   if (usedResources[frameworkId].empty()) {
     usedResources.erase(frameworkId);
   }
@@ -278,7 +279,8 @@ void Node::removeTask(Task* task)
       task->state() != TASK_UNREACHABLE) {
     // We cannot call `Node::recoverResources()` here because
     // it expects the task to be terminal or unreachable.
-    usedResources[frameworkId] -= task->resources();
+    usedResources[frameworkId] -=
+      controller->filterNodeResources(task->resources());
     if (usedResources[frameworkId].empty()) {
       usedResources.erase(frameworkId);
     }

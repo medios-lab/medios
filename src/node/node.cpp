@@ -2175,10 +2175,43 @@ void Node::doReliableRegistration(Duration maxBackoff)
 }
 
 
+void Node::recordExternalNoPrepProviders(
+    const RepeatedPtrField<ResourceProviderID>& providerIds)
+{
+  bool changed = false;
+  foreach (const ResourceProviderID& providerId, providerIds) {
+    if (!externalNoPrepProviderIds.contains(providerId)) {
+      externalNoPrepProviderIds.insert(providerId);
+      changed = true;
+    }
+  }
+
+  if (changed && os::exists(metaDir)) {
+    vector<string> lines;
+    foreach (
+        const ResourceProviderID& providerId, externalNoPrepProviderIds) {
+      lines.push_back(providerId.value());
+    }
+    const string path = path::join(metaDir, "external_no_prep_providers");
+    Try<Nothing> write = state::checkpoint(path, strings::join("\n", lines));
+    if (write.isError()) {
+      LOG(WARNING) << "Failed to checkpoint external no-prep provider IDs to '"
+                   << path << "': " << write.error();
+    }
+  }
+}
+
+
 void Node::handleRunTaskMessage(
     const UPID& from,
     RunTaskMessage&& runTaskMessage)
 {
+  if (controller == from &&
+      !runTaskMessage.external_no_prep_provider_ids().empty()) {
+    recordExternalNoPrepProviders(
+        runTaskMessage.external_no_prep_provider_ids());
+  }
+
   runTask(
       from,
       runTaskMessage.framework(),
@@ -3131,11 +3164,13 @@ void Node::__run(
         if (resourceVersion != receivedResourceVersions.at(None())) {
           kill = "Task assumes outdated resource state";
         }
-      } else {
+      } else if (!externalNoPrepProviderIds.contains(
+                     resourceProviderId.get())) {
         ResourceProvider* resourceProvider =
           getResourceProvider(resourceProviderId.get());
 
         if (resourceProvider == nullptr ||
+            !receivedResourceVersions.contains(resourceProviderId) ||
             resourceProvider->resourceVersion !=
               receivedResourceVersions.at(resourceProviderId.get())) {
           kill = "Task assumes outdated resource state";
@@ -4029,6 +4064,12 @@ void Node::handleRunTaskGroupMessage(
     const UPID& from,
     RunTaskGroupMessage&& runTaskGroupMessage)
 {
+  if (controller == from &&
+      !runTaskGroupMessage.external_no_prep_provider_ids().empty()) {
+    recordExternalNoPrepProviders(
+        runTaskGroupMessage.external_no_prep_provider_ids());
+  }
+
   runTaskGroup(
       from,
       runTaskGroupMessage.framework(),
@@ -8074,6 +8115,21 @@ Future<Nothing> Node::recover(const Try<state::State>& state)
   Option<ResourcesState> resourcesState = state->resources;
   Option<NodeState> nodeState = state->node;
 
+  const string externalProvidersPath =
+    path::join(metaDir, "external_no_prep_providers");
+  if (os::exists(externalProvidersPath)) {
+    Try<string> read = os::read(externalProvidersPath);
+    if (read.isSome()) {
+      foreach (const string& line, strings::tokenize(read.get(), "\n")) {
+        if (!line.empty()) {
+          ResourceProviderID providerId;
+          providerId.set_value(line);
+          externalNoPrepProviderIds.insert(providerId);
+        }
+      }
+    }
+  }
+
   // With the addition of frameworks with multiple roles, we
   // need to inject the allocated role into each allocated
   // `Resource` object that we've persisted. Note that we
@@ -9727,7 +9783,8 @@ Future<Nothing> Node::publishResources(
 {
   hashset<ResourceProviderID> resourceProviderIds;
   foreach (const Resource& resource, resources) {
-    if (resource.has_provider_id()) {
+    if (resource.has_provider_id() &&
+        !externalNoPrepProviderIds.contains(resource.provider_id())) {
       resourceProviderIds.insert(resource.provider_id());
     }
   }

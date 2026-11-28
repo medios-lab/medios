@@ -916,6 +916,14 @@ void Controller::initialize()
           logRequest(request);
           return http.scheduler(request, principal);
         });
+  route("/api/v1/resource_provider",
+        READWRITE_HTTP_AUTHENTICATION_REALM,
+        None(),
+        [this](const process::http::Request& request,
+               const Option<Principal>& principal) {
+          logRequest(request);
+          return externalResourceProviderApi(request, principal);
+        });
   route("/create-volumes",
         READWRITE_HTTP_AUTHENTICATION_REALM,
         Http::CREATE_VOLUMES_HELP(),
@@ -1149,6 +1157,10 @@ void Controller::finalize()
   // allocator.
   // TODO(vinod): Fix the above race by changing the allocator
   // interface to return a stream of offer events.
+
+  // Clean up controller-managed external resource providers and node-less
+  // offers before tearing down nodes and frameworks.
+  finalizeExternalResourceProviders();
 
   // Remove the nodes.
   foreachvalue (Node* node, nodes.registered) {
@@ -1820,6 +1832,8 @@ Future<Nothing> Controller::_recover(const Registry& registry)
 
   allocator->updateWeights(weightInfos);
 
+  initializeExternalResourceProviders(registry);
+
   // Recovery is now complete!
   LOG(INFO) << "Recovered " << registry.nodes().nodes().size() << " nodes"
             << " from the registry (" << Bytes(registry.ByteSize()) << ")"
@@ -2035,6 +2049,8 @@ void Controller::recoveredNodesTimeout(const Registry& registry)
         nodes.reregistering.contains(node.info().id())) {
       continue;
     }
+
+    failoverUnreachableNodeOccurred = true;
 
     Future<Nothing> acquire = Nothing();
 
@@ -2817,6 +2833,8 @@ void Controller::_subscribe(
     // Start the heartbeat after sending SUBSCRIBED event.
     framework->heartbeat();
 
+    generateExternalOffers();
+
     if (!subscribers.subscribed.empty()) {
       subscribers.send(
           protobuf::controller::event::createFrameworkAdded(*framework));
@@ -2995,6 +3013,13 @@ void Controller::subscribe(
   }
 
   validationError = validateFramework(frameworkInfo);
+
+  if (validationError.isNone() &&
+      protobuf::framework::Capabilities(frameworkInfo.capabilities())
+        .externalResources) {
+    validationError = Error(
+        "EXTERNAL_RESOURCES capability requires the HTTP v1 scheduler API");
+  }
 
   if (validationError.isSome()) {
     refuseSubscription(validationError->message);
@@ -3473,12 +3498,19 @@ void Controller::deactivate(Framework* framework, bool rescind)
   allocator->deactivateFramework(framework->id());
 
   // Remove the framework's offers.
+  bool hadExternalOffers = false;
   foreach (Offer* offer, utils::copy(framework->offers)) {
+    if (!offer->has_node_id()) {
+      hadExternalOffers = true;
+    }
     if (rescind) {
       rescindOffer(offer);
     } else {
       discardOffer(offer);
     }
+  }
+  if (hadExternalOffers) {
+    generateExternalOffers();
   }
 
   // Remove the framework's inverse offers.
@@ -3501,6 +3533,11 @@ void Controller::disconnect(Node* node)
   CHECK_NOTNULL(node);
 
   LOG(INFO) << "Disconnecting node " << *node;
+
+  abortPendingConsumableLaunchesForNode(
+      node->id,
+      TaskStatus::REASON_NODE_DISCONNECTED,
+      "Node disconnected before consumable reservation completed");
 
   node->connected = false;
 
@@ -3626,6 +3663,15 @@ void Controller::suppress(
     }
 
     roles.insert(role);
+  }
+
+  if (roles.empty()) {
+    suppressedExternalRoles[framework->id()] =
+      hashset<string>(framework->roles);
+  } else {
+    foreach (const string& role, roles) {
+      suppressedExternalRoles[framework->id()].insert(role);
+    }
   }
 
   allocator->suppressOffers(framework->id(), roles);
@@ -3996,9 +4042,13 @@ void Controller::accept(
     // notifications.
 
     // Discard existing offers.
+    bool hadExternalOffers = false;
     foreach (const OfferID& offerId, accept.offer_ids()) {
       Offer* offer = getOffer(offerId);
       if (offer != nullptr) {
+        if (!offer->has_node_id()) {
+          hadExternalOffers = true;
+        }
         discardOffer(offer);
       } else {
         // If the offer was not in our offer set, then this offer is no
@@ -4006,6 +4056,9 @@ void Controller::accept(
         LOG(WARNING) << "Ignoring accept of offer " << offerId
                      << " since it is no longer valid";
       }
+    }
+    if (hadExternalOffers) {
+      generateExternalOffers();
     }
 
     LOG(WARNING) << "ACCEPT call used invalid offers '" << accept.offer_ids()
@@ -4064,30 +4117,31 @@ void Controller::accept(
   }
 
   // From now on, we are handling the valid offers case.
-
-  // Get node id and allocation info from some existing offer
-  // (as they are valid, they must have the same node id and allocation info).
-  const Offer* existingOffer = ([this](const RepeatedPtrField<OfferID>& ids) {
-    for (const OfferID& id : ids) {
-      const Offer* offer = getOffer(id);
-      if (offer != nullptr) {
-        return offer;
+  // An ACCEPT may carry node-scoped offers (one node), external-only offers
+  // (zero nodes), or a joint combination (external + one node).
+  const Offer* anyOffer = nullptr;
+  const Offer* nodeOffer = nullptr;
+  for (const OfferID& id : accept.offer_ids()) {
+    const Offer* offer = getOffer(id);
+    if (offer != nullptr) {
+      if (anyOffer == nullptr) {
+        anyOffer = offer;
+      }
+      if (offer->has_node_id() && nodeOffer == nullptr) {
+        nodeOffer = offer;
       }
     }
+  }
+  CHECK_NOTNULL(anyOffer);
 
-    LOG(FATAL) << "No validated offer_ids correspond to existing offers";
-  })(accept.offer_ids());
+  Resource::AllocationInfo allocationInfo = anyOffer->allocation_info();
 
-  // TODO(bmahler): We currently only support using multiple offers
-  // for a single node.
-  NodeID nodeId = existingOffer->node_id();
+  if (nodeOffer == nullptr) {
+    acceptExternalOnly(framework, allocationInfo, std::move(accept));
+    return;
+  }
 
-  // TODO(asekretenko): The code below is copying AllocationInfo (and later
-  // injecting it into operations) as a whole, but only the 'role' field is
-  // subject to offer validation. As for now, this works fine, because
-  // AllocationInfo has no other fields. However, this is fragile and can
-  // silently break if more fields are added to AllocationInfo.
-  Resource::AllocationInfo allocationInfo = existingOffer->allocation_info();
+  NodeID nodeId = nodeOffer->node_id();
 
   Node* node = nodes.registered.get(nodeId);
   CHECK(node != nullptr) << nodeId;
@@ -4162,6 +4216,16 @@ void Controller::accept(
                             " for the scheduler API.");
             }
             break;
+          case Offer::Operation::RELEASE_CONSUMABLE:
+            error = Error(
+                "RELEASE_CONSUMABLE is controller-internal and cannot be "
+                "submitted via ACCEPT");
+            break;
+          case Offer::Operation::RESERVE_CONSUMABLE:
+            error = Error(
+                "RESERVE_CONSUMABLE without LAUNCH requires an external-only "
+                "ACCEPT without node offers");
+            break;
           case Offer::Operation::UNRESERVE:
           case Offer::Operation::CREATE:
           case Offer::Operation::DESTROY:
@@ -4185,7 +4249,9 @@ void Controller::accept(
           case Offer::Operation::GROW_VOLUME:
           case Offer::Operation::SHRINK_VOLUME:
           case Offer::Operation::CREATE_DISK:
-          case Offer::Operation::DESTROY_DISK: {
+          case Offer::Operation::DESTROY_DISK:
+          case Offer::Operation::RESERVE_CONSUMABLE:
+          case Offer::Operation::RELEASE_CONSUMABLE: {
             drop(framework,
                  operation,
                  "Operation attempted with invalid resources: " +
@@ -4246,7 +4312,9 @@ void Controller::accept(
           case Offer::Operation::GROW_VOLUME:
           case Offer::Operation::SHRINK_VOLUME:
           case Offer::Operation::CREATE_DISK:
-          case Offer::Operation::DESTROY_DISK: {
+          case Offer::Operation::DESTROY_DISK:
+          case Offer::Operation::RESERVE_CONSUMABLE:
+          case Offer::Operation::RELEASE_CONSUMABLE: {
             if (framework->http().isNone()) {
               const string message =
                 "The 'id' field was set in an offer operation, but operation"
@@ -4322,7 +4390,9 @@ void Controller::accept(
       case Offer::Operation::GROW_VOLUME:
       case Offer::Operation::SHRINK_VOLUME:
       case Offer::Operation::CREATE_DISK:
-      case Offer::Operation::DESTROY_DISK: {
+      case Offer::Operation::DESTROY_DISK:
+      case Offer::Operation::RESERVE_CONSUMABLE:
+      case Offer::Operation::RELEASE_CONSUMABLE: {
         // No-op.
         break;
       }
@@ -4417,11 +4487,18 @@ void Controller::_accept(
     scheduler::Call::Accept&& accept)
 {
   auto discardOffers = [this](const RepeatedPtrField<OfferID>& ids) {
+    bool hadExternalOffers = false;
     for (const OfferID& offerId : ids) {
       Offer* offer = getOffer(offerId);
       if (offer != nullptr) {
+        if (!offer->has_node_id()) {
+          hadExternalOffers = true;
+        }
         discardOffer(offer);
       }
+    }
+    if (hadExternalOffers) {
+      generateExternalOffers();
     }
   };
 
@@ -4500,6 +4577,7 @@ void Controller::_accept(
 
   Resources offeredResources;
   size_t offersAccepted = 0;
+  bool hadExternalOffer = false;
 
   foreach (const OfferID& offerId, accept.offer_ids()) {
     Offer* offer = getOffer(offerId);
@@ -4510,6 +4588,11 @@ void Controller::_accept(
     }
     offeredResources += offer->resources();
     ++offersAccepted;
+
+    if (!offer->has_node_id()) {
+      hadExternalOffer = true;
+      recoverExternalOfferResources(offer, false);
+    }
 
     _removeOffer(framework, offer);
   }
@@ -4972,6 +5055,18 @@ void Controller::_accept(
           Option<Error> error =
             validation::task::validate(task, framework, node, available);
 
+          if (error.isNone()) {
+            error = validateTaskExternalResources(task);
+          }
+
+          if (error.isNone() &&
+              hasConsumableExternalResources(task.resources()) &&
+              operation.launch().task_infos_size() > 1) {
+            error = Error(
+                "Joint ACCEPT with CONSUMABLE external resources supports at "
+                "most one task per LAUNCH operation");
+          }
+
           if (error.isSome()) {
             const StatusUpdate& update = protobuf::createStatusUpdate(
                 framework->id(),
@@ -4997,6 +5092,52 @@ void Controller::_accept(
 
           // Add task.
           {
+            if (hasConsumableExternalResources(task.resources())) {
+              Resources consumed = task.resources();
+              bool launchExecutor = true;
+              bool executorAddedToNode = false;
+
+              if (task.has_executor()) {
+                launchExecutor = isLaunchExecutor(
+                    task.executor().executor_id(), framework, node);
+
+                if (launchExecutor) {
+                  addExecutor(task.executor(), framework, node);
+                  consumed += task.executor().resources();
+                  executorAddedToNode = true;
+                }
+              }
+
+              CHECK(available.contains(consumed))
+                << available << " does not contain " << consumed;
+
+              const Resources& consumedShared = consumed.shared();
+              foreach (const Resource& resource, consumedShared) {
+                CHECK(remainingSharedResources.contains(resource));
+              }
+
+              Resources additional =
+                consumedShared - remainingResources.shared();
+              if (!additional.empty()) {
+                conversions.emplace_back(Resources(), additional);
+              }
+
+              remainingResources -= consumed;
+              const Resources nodeConsumed = filterNodeResources(consumed);
+              launchResources += nodeConsumed;
+              allocateReusableExternalResources(consumed);
+
+              startPendingConsumableLaunch(
+                  framework,
+                  node,
+                  task,
+                  launchExecutor,
+                  executorAddedToNode,
+                  filterNodeResources(task.resources()),
+                  filterExternalResources(consumed));
+              continue;
+            }
+
             Resources consumed;
 
             bool launchExecutor = true;
@@ -5042,7 +5183,8 @@ void Controller::_accept(
             }
 
             remainingResources -= consumed;
-            launchResources += consumed;
+            launchResources += filterNodeResources(consumed);
+            allocateReusableExternalResources(consumed);
 
             RunTaskMessage message;
             message.mutable_framework()->MergeFrom(framework->info);
@@ -5062,6 +5204,8 @@ void Controller::_accept(
 
             message.mutable_resource_version_uuids()->CopyFrom(
                 protobuf::createResourceVersions(resourceVersions));
+            populateExternalNoPrepProviderIds(
+                message.mutable_external_no_prep_provider_ids());
 
             // TODO(anand): We set 'pid' to UPID() for http frameworks
             // as 'pid' was made optional in 0.24.0. In 0.25.0, we
@@ -5160,6 +5304,26 @@ void Controller::_accept(
           error = validation::task::group::validate(
               taskGroup, executor, framework, node, remainingResources);
 
+          if (error.isNone()) {
+            if (hasConsumableExternalResources(executor.resources())) {
+              error = Error(
+                  "LAUNCH_GROUP is not supported with CONSUMABLE external "
+                  "resources");
+            }
+            foreach (const TaskInfo& task, taskGroup.tasks()) {
+              if (error.isSome()) {
+                break;
+              }
+              if (hasConsumableExternalResources(task.resources())) {
+                error = Error(
+                    "LAUNCH_GROUP is not supported with CONSUMABLE external "
+                    "resources");
+                break;
+              }
+              error = validateTaskExternalResources(task);
+            }
+          }
+
           if (error.isSome()) {
             reason = TaskStatus::REASON_TASK_GROUP_INVALID;
           }
@@ -5210,6 +5374,8 @@ void Controller::_accept(
 
         message.mutable_resource_version_uuids()->CopyFrom(
             protobuf::createResourceVersions(resourceVersions));
+        populateExternalNoPrepProviderIds(
+            message.mutable_external_no_prep_provider_ids());
 
         set<TaskID> taskIds;
         Resources totalResources;
@@ -5247,7 +5413,8 @@ void Controller::_accept(
           << remainingResources << " does not contain " << totalResources;
 
         remainingResources -= totalResources;
-        launchResources += totalResources;
+        launchResources += filterNodeResources(totalResources);
+        allocateReusableExternalResources(totalResources);
 
         // If the node does not support reservation refinement, downgrade
         // the task and executor resources to the "pre-reservation-refinement"
@@ -5362,6 +5529,15 @@ void Controller::_accept(
         break;
       }
 
+      case Offer::Operation::RESERVE_CONSUMABLE:
+      case Offer::Operation::RELEASE_CONSUMABLE: {
+        drop(framework,
+             operation,
+             "Direct consumable provider operations are not permitted in "
+             "node-accompanied ACCEPT");
+        break;
+      }
+
       case Offer::Operation::UNKNOWN: {
         LOG(WARNING) << "Ignoring unknown operation";
         break;
@@ -5369,41 +5545,25 @@ void Controller::_accept(
     }
   }
 
+  const Resources nodeOfferedResources = filterNodeResources(offeredResources);
+  const Resources nodeRemainingResources =
+    filterNodeResources(remainingResources);
+  const Resources nodeResizedResources = filterNodeResources(resizedResources);
+  const Resources nodeLaunchResources = filterNodeResources(launchResources);
+
   // Update the allocator based on the operations.
   if (!conversions.empty()) {
     allocator->updateAllocation(
         frameworkId,
         nodeId,
-        offeredResources,
+        nodeOfferedResources,
         conversions);
   }
 
-  // We now need to compute the amounts of remaining (1) speculatively converted
-  // resources to recover without a filter and (2) resources that are implicitly
-  // declined with the filter:
-  //
-  // Speculatively converted resources
-  //   = (offered resources).apply(speculative operations)
-  //       - resources consumed by non-speculative operations
-  //       - offered resources not consumed by any operation
-  //   = remaining resources - offered resources not consumed by any operation
-  //   = remaining resources - offered resources
-  //
-  // (The last equality holds because resource subtraction yields no negatives.)
-  //
-  // Implicitly declined resources
-  //   = (offered resources).apply(speculative operations)
-  //       - resources consumed by non-speculative operations
-  //       - speculatively converted resources
-  //   = remaining resources - speculatively converted resources
-  //
-  // TODO(zhitao): Right now `GROW_VOLUME` and `SHRINK_VOLUME` are implemented
-  // as speculative operations. Since the plan is to make them non-speculative
-  // in the future, their results are not in the remaining resources, so we add
-  // them back here. Remove this once the operations become non-speculative.
   Resources speculativelyConverted =
-    remainingResources + resizedResources - offeredResources;
-  Resources implicitlyDeclined = remainingResources - speculativelyConverted;
+    nodeRemainingResources + nodeResizedResources - nodeOfferedResources;
+  Resources implicitlyDeclined =
+    nodeRemainingResources - speculativelyConverted;
 
   // Prevent any allocations from occurring during resource recovery below.
   //
@@ -5425,11 +5585,15 @@ void Controller::_accept(
         frameworkId, nodeId, implicitlyDeclined, accept.filters(), false);
   }
 
-  if (!launchResources.empty()) {
-    allocator->transitionOfferedToAllocated(nodeId, launchResources);
+  if (!nodeLaunchResources.empty()) {
+    allocator->transitionOfferedToAllocated(nodeId, nodeLaunchResources);
   }
 
   allocator->resume();
+
+  if (hadExternalOffer) {
+    generateExternalOffers();
+  }
 }
 
 
@@ -5504,10 +5668,14 @@ void Controller::decline(
   ++metrics->messages_decline_offers;
 
   size_t offersDeclined = 0;
+  bool declinedExternalOffer = false;
 
   foreach (const OfferID& offerId, decline.offer_ids()) {
     Offer* offer = getOffer(offerId);
     if (offer != nullptr) {
+      if (!offer->has_node_id()) {
+        declinedExternalOffer = true;
+      }
       discardOffer(offer, decline.filters());
       offersDeclined++;
       continue;
@@ -5520,6 +5688,10 @@ void Controller::decline(
   }
 
   framework->metrics.offers_declined += offersDeclined;
+
+  if (declinedExternalOffer) {
+    generateExternalOffers();
+  }
 }
 
 
@@ -5579,7 +5751,8 @@ void Controller::checkAndTransitionDrainingNode(Node* node)
 
   // Check if the node has any tasks running or operations pending.
   if (!node->tasks.empty() ||
-      !node->operations.empty()) {
+      !node->operations.empty() ||
+      hasPendingConsumableLaunchesOnNode(nodeId)) {
     size_t numTasks = 0u;
     foreachvalue (const auto& frameworkTasks, node->tasks) {
       numTasks += frameworkTasks.size();
@@ -5715,7 +5888,19 @@ void Controller::revive(
     roles.insert(role);
   }
 
+  if (roles.empty()) {
+    suppressedExternalRoles.erase(framework->id());
+  } else if (suppressedExternalRoles.contains(framework->id())) {
+    foreach (const string& role, roles) {
+      suppressedExternalRoles[framework->id()].erase(role);
+    }
+    if (suppressedExternalRoles[framework->id()].empty()) {
+      suppressedExternalRoles.erase(framework->id());
+    }
+  }
+
   allocator->reviveOffers(framework->id(), roles);
+  generateExternalOffers();
 }
 
 
@@ -5763,6 +5948,10 @@ void Controller::kill(Framework* framework, const scheduler::Call::Kill& kill)
             << " of framework " << *framework;
 
   ++metrics->messages_kill_task;
+
+  if (tryKillPendingConsumableLaunch(framework, taskId, nodeId)) {
+    return;
+  }
 
   Task* task = framework->getTask(taskId);
   if (task == nullptr) {
@@ -6001,7 +6190,12 @@ void Controller::acknowledgeOperationStatus(
   CHECK_SOME(statusUuid_);
   const id::UUID statusUuid = statusUuid_.get();
 
-  CHECK(acknowledge.has_node_id());
+  if (!acknowledge.has_node_id()) {
+    handleExternalAcknowledgeOperationStatus(
+        framework, std::move(acknowledge));
+    return;
+  }
+
   const NodeID& nodeId = acknowledge.node_id();
 
   Node* node = nodes.registered.get(nodeId);
@@ -7618,7 +7812,10 @@ void Controller::updateFramework(
     }
   }
 
+  rescindIncompatibleExternalOffers(framework, frameworkInfo);
+
   framework->update(frameworkInfo, std::move(offerConstraints));
+  generateExternalOffers();
 }
 
 
@@ -8926,6 +9123,9 @@ void Controller::markGone(const NodeID& nodeId, const TimeInfo& goneTime)
     // order to send task status updates. We could retain this node ID and send
     // updates upon reregistration but do not currently do this. See MESOS-9739.
     if (nodes.recovered.contains(nodeId)) {
+      nodes.recovered.erase(nodeId);
+      failoverUnreachableNodeOccurred = true;
+      maybeReconcileRecoveredPreDispatchClaims();
       return;
     }
 
@@ -9516,7 +9716,7 @@ void Controller::reconcileOperations(
           None(),
           nodeId,
           resourceProviderId);
-    } else {
+    } else if (!tryReconcileExternalOperation(framework, operation, &status)) {
       // (7) Operation is unknown, node is unknown: OPERATION_UNKNOWN.
       status = protobuf::createOperationStatus(
           OperationState::OPERATION_UNKNOWN,
@@ -10427,6 +10627,8 @@ void Controller::connectAndActivateRecoveredFramework(
 
     // Start the heartbeat after sending SUBSCRIBED event.
     framework->heartbeat();
+
+    generateExternalOffers();
   }
 }
 
@@ -10517,8 +10719,15 @@ void Controller::failoverFramework(
 void Controller::_failoverFramework(Framework* framework)
 {
   // Discard the framework's offers, if they weren't removed before.
+  bool hadExternalOffers = false;
   foreach (Offer* offer, utils::copy(framework->offers)) {
+    if (!offer->has_node_id()) {
+      hadExternalOffers = true;
+    }
     discardOffer(offer);
+  }
+  if (hadExternalOffers) {
+    generateExternalOffers();
   }
 
   // Also remove the inverse offers.
@@ -10570,6 +10779,8 @@ void Controller::removeFramework(Framework* framework)
   CHECK_NOTNULL(framework);
 
   LOG(INFO) << "Removing framework " << *framework;
+
+  suppressedExternalRoles.erase(framework->id());
 
   if (framework->active()) {
     // Deactivate framework, but don't bother rescinding offers
@@ -10669,6 +10880,8 @@ void Controller::removeFramework(Framework* framework)
     framework->unreachableTasks.erase(taskId);
   }
 
+  abortPendingConsumableLaunchesForFramework(framework);
+
   // Remove the framework's executors for correct resource accounting.
   foreachkey (const NodeID& nodeId, utils::copy(framework->executors)) {
     Node* node = nodes.registered.get(nodeId);
@@ -10688,17 +10901,16 @@ void Controller::removeFramework(Framework* framework)
     // operation will remain allocated until a terminal operation
     // status update is received.
     if (!protobuf::isSpeculativeOperation(operation->info())) {
-      CHECK(operation->has_node_id())
-        << "External resource provider is not supported yet";
+      if (operation->has_node_id()) {
+        Node* node = nodes.registered.get(operation->node_id());
+        CHECK(node != nullptr) << operation->node_id();
 
-      Node* node = nodes.registered.get(operation->node_id());
-      CHECK(node != nullptr) << operation->node_id();
+        node->markOperationAsOrphan(operation);
 
-      node->markOperationAsOrphan(operation);
-
-      // We defer the required updates to the allocator until after the
-      // framework has been removed from the allocator.
-      nodesWithOrphanOperations.insert(node);
+        // We defer the required updates to the allocator until after the
+        // framework has been removed from the allocator.
+        nodesWithOrphanOperations.insert(node);
+      }
     }
 
     framework->removeOperation(operation);
@@ -10942,6 +11154,8 @@ void Controller::addNode(
       node->totalResources,
       node->usedResources);
 
+  reconstructExternalProviderUsedFromNode(node);
+
   if (!subscribers.subscribed.empty()) {
     subscribers.send(protobuf::controller::event::createNodeAdded(
         *node,
@@ -11033,6 +11247,11 @@ void Controller::_removeNode(
   if (reason.isSome()) {
     ++utils::copy(reason.get()); // Remove const.
   }
+
+  abortPendingConsumableLaunchesForNode(
+      node->id,
+      TaskStatus::REASON_NODE_REMOVED,
+      "Node " + node->info.hostname() + " removed: " + removalCause);
 
   // We want to remove the node first, to avoid the allocator
   // re-allocating the recovered resources.
@@ -11162,6 +11381,11 @@ void Controller::__removeNode(
     const string& message,
     const Option<TimeInfo>& unreachableTime)
 {
+  abortPendingConsumableLaunchesForNode(
+      node->id,
+      TaskStatus::REASON_NODE_REMOVED,
+      message);
+
   // We want to remove the node first, to avoid the allocator
   // re-allocating the recovered resources.
   allocator->removeNode(node->id);
@@ -11425,12 +11649,17 @@ void Controller::updateTask(Task* task, const StatusUpdate& update)
   // Once the task transitioned to terminal or unreachable,
   // recover the resources.
   if (transitionedToTerminalOrUnreachable) {
-    allocator->recoverResources(
-        task->framework_id(),
-        task->node_id(),
-        task->resources(),
-        None(),
-        true);
+    const Resources nodeResources = filterNodeResources(task->resources());
+    if (!nodeResources.empty()) {
+      allocator->recoverResources(
+          task->framework_id(),
+          task->node_id(),
+          nodeResources,
+          None(),
+          true);
+    }
+
+    recoverReusableExternalResources(task->resources());
 
     // The node owns the Task object and cannot be nullptr.
     Node* node = nodes.registered.get(task->node_id());
@@ -11508,12 +11737,16 @@ void Controller::removeTask(Task* task, bool unreachable)
                  << " on node " << *node
                  << " in non-terminal state " << task->state();
 
-    allocator->recoverResources(
-        task->framework_id(),
-        task->node_id(),
-        resources,
-        None(),
-        true);
+    const Resources nodeResources = filterNodeResources(resources);
+    if (!nodeResources.empty()) {
+      allocator->recoverResources(
+          task->framework_id(),
+          task->node_id(),
+          nodeResources,
+          None(),
+          true);
+    }
+    recoverReusableExternalResources(resources);
   } else {
     // Note that we use `Resources` for output as it's faster than
     // logging raw protobuf data.
@@ -11671,8 +11904,13 @@ void Controller::updateOperation(
   Try<Resources> consumed = protobuf::getConsumedResources(operation->info());
   CHECK_SOME(consumed);
 
-  CHECK(operation->has_node_id())
-    << "External resource provider is not supported yet";
+  if (!operation->has_node_id()) {
+    Framework* framework = getFramework(operation->framework_id());
+    if (framework != nullptr) {
+      framework->recoverResources(operation);
+    }
+    return;
+  }
 
   // The node owns the Operation object and cannot be nullptr.
   // TODO(jieyu): Revisit this once we introduce support for external
@@ -11838,16 +12076,28 @@ void Controller::removeOperation(Operation* operation)
     framework->removeOperation(operation);
   }
 
-  // Remove from node.
-  CHECK(operation->has_node_id())
-    << "External resource provider is not supported yet";
+  OperationState state = operation->latest_status().state();
 
+  if (!operation->has_node_id()) {
+    Result<ResourceProviderID> providerId =
+      getResourceProviderId(operation->info());
+    if (providerId.isSome() &&
+        externalResourceProviders.contains(providerId.get())) {
+      externalResourceProviders.at(providerId.get())
+        .operations.erase(operation->uuid());
+    }
+    if (!protobuf::isTerminalState(state)) {
+      metrics->decrementOperationState(operation->info().type(), state);
+    }
+    delete operation;
+    return;
+  }
+
+  // Remove from node.
   Node* node = nodes.registered.get(operation->node_id());
   CHECK(node != nullptr) << operation->node_id();
 
   node->removeOperation(operation);
-
-  OperationState state = operation->latest_status().state();
 
   // The common case is that an operation is removed after a terminal status
   // update has been acknowledged, in thase we have nothing to do here because
@@ -12031,7 +12281,11 @@ void Controller::offerTimeout(const OfferID& offerId)
 {
   Offer* offer = getOffer(offerId);
   if (offer != nullptr) {
+    const bool isExternal = !offer->has_node_id();
     rescindOffer(offer);
+    if (isExternal) {
+      generateExternalOffers();
+    }
   }
 }
 
@@ -12049,12 +12303,16 @@ void Controller::rescindOffer(Offer* offer, const Option<Filters>& filters)
   framework->metrics.offers_rescinded++;
   framework->send(message);
 
-  allocator->recoverResources(
-      offer->framework_id(),
-      offer->node_id(),
-      offer->resources(),
-      filters,
-      false);
+  if (offer->has_node_id()) {
+    allocator->recoverResources(
+        offer->framework_id(),
+        offer->node_id(),
+        offer->resources(),
+        filters,
+        false);
+  } else {
+    recoverExternalOfferResources(offer, false);
+  }
 
   _removeOffer(framework, offer);
 }
@@ -12067,12 +12325,17 @@ void Controller::discardOffer(Offer* offer, const Option<Filters>& filters)
     << "Unknown framework " << offer->framework_id()
     << " in the offer " << offer->id();
 
-  allocator->recoverResources(
-      offer->framework_id(),
-      offer->node_id(),
-      offer->resources(),
-      filters,
-      false);
+  const bool isExternal = !offer->has_node_id();
+  if (!isExternal) {
+    allocator->recoverResources(
+        offer->framework_id(),
+        offer->node_id(),
+        offer->resources(),
+        filters,
+        false);
+  } else {
+    recoverExternalOfferResources(offer, false);
+  }
 
   _removeOffer(framework, offer);
 }
@@ -12083,14 +12346,16 @@ void Controller::_removeOffer(Framework* framework, Offer* offer)
   CHECK_EQ(framework->id(), offer->framework_id());
   framework->removeOffer(offer);
 
-  // Remove from node.
-  Node* node = nodes.registered.get(offer->node_id());
+  if (offer->has_node_id()) {
+    // Remove from node.
+    Node* node = nodes.registered.get(offer->node_id());
 
-  CHECK(node != nullptr)
-    << "Unknown node " << offer->node_id()
-    << " in the offer " << offer->id();
+    CHECK(node != nullptr)
+      << "Unknown node " << offer->node_id()
+      << " in the offer " << offer->id();
 
-  node->removeOffer(offer);
+    node->removeOffer(offer);
+  }
 
   // Remove and cancel offer removal timers. Canceling the Timers is
   // only done to avoid having too many active Timers in libprocess.

@@ -332,6 +332,10 @@ message RunTaskMessage {
   // Starting 1.5, this field will always be set. Node should only launch
   // an executor if this field value is true.
   optional bool launch_executor = 6;
+
+  // Controller-verified external resource provider IDs whose resources do not
+  // require node-side publication.
+  repeated ResourceProviderID external_no_prep_provider_ids = 7;
 }
 
 
@@ -366,6 +370,10 @@ message RunTaskGroupMessage {
   // Starting 1.5, this field will always be set. Node should only launch
   // an executor if this field value is true.
   optional bool launch_executor = 5;
+
+  // Controller-verified external resource provider IDs whose resources do not
+  // require node-side publication.
+  repeated ResourceProviderID external_no_prep_provider_ids = 6;
 }
 
 

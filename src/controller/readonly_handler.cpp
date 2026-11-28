@@ -2273,6 +2273,16 @@ pair<Response, Option<Controller::ReadOnlyHandler::PostProcessing>>
     }
   }
 
+  foreachvalue (
+      const Controller::ExternalResourceProviderState& externalProvider,
+      controller->externalResourceProviders) {
+    foreachvalue (const Operation* operation, externalProvider.operations) {
+      if (approved(*operation)) {
+        operations->add_operations()->CopyFrom(*operation);
+      }
+    }
+  }
+
   return pair<Response, Option<Controller::ReadOnlyHandler::PostProcessing>>(
       OK(serialize(outputContentType, evolve(response)),
          stringify(outputContentType)),

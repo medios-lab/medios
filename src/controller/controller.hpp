@@ -88,6 +88,9 @@
 
 #include "messages/messages.hpp"
 
+#include "resource_provider/manager.hpp"
+#include "resource_provider/registry.hpp"
+
 namespace process {
 class RateLimiter; // Forward declaration.
 }
@@ -514,6 +517,33 @@ public:
   {
     return info_;
   }
+
+  bool isExternalResourceProvider(
+      const ResourceProviderID& providerId) const;
+
+  bool isReusableExternalResourceProvider(
+      const ResourceProviderID& providerId) const;
+
+  bool isConsumableExternalResourceProvider(
+      const ResourceProviderID& providerId) const;
+
+  bool hasConsumableExternalResources(const Resources& resources) const;
+
+  Resources filterNodeResources(const Resources& resources) const;
+
+  Resources filterExternalResources(const Resources& resources) const;
+
+  Option<Error> validateExternalOffer(const Offer* offer) const;
+
+  Option<Error> validateExternalOfferNodeEligibility(
+      const Offer* offer,
+      const Node* node) const;
+
+  bool hasPendingConsumableTask(
+      const FrameworkID& frameworkId,
+      const TaskID& taskId) const;
+
+  bool hasPendingConsumableLaunchesOnNode(const NodeID& nodeId) const;
 
 protected:
   void initialize() override;
@@ -2389,6 +2419,154 @@ private:
 
   ::medios::allocator::OfferConstraintsFilter::Options
     offerConstraintsFilterOptions;
+
+  struct PendingExternalClaim
+  {
+    UUID operationUuid;
+    ResourceProviderID providerId;
+    FrameworkID frameworkId;
+    std::string claimId;
+    Option<std::string> accountingEpoch;
+    Resources resource;
+    bool reflectedInUpdateState = false;
+    bool launchResolved = false;
+    Option<UUID> pendingAckStatusUuid;
+  };
+
+  struct PendingConsumableLaunch
+  {
+    UUID operationUuid;
+    ResourceProviderID providerId;
+    FrameworkID frameworkId;
+    NodeID nodeId;
+    TaskInfo task;
+    bool launchExecutor = false;
+    bool executorAddedToNode = false;
+    Resources nodeConsumed;
+    Resources reusableExternalConsumed;
+    Option<std::string> accountingEpoch;
+    bool operationFinished = false;
+    bool abortedBeforeFinish = false;
+    Option<TaskState> abortTaskState;
+    Option<TaskStatus::Reason> abortReason;
+    std::string abortMessage;
+  };
+
+  struct ExternalResourceProviderState
+  {
+    ResourceProviderInfo info;
+    bool subscribed = false;
+    Option<UUID> resourceVersion;
+    Option<std::string> accountingEpoch;
+    Resources providerResources;
+    Resources usedResources;
+    Resources offeredResources;
+    hashmap<OfferID, Offer*> offers;
+    hashmap<OfferID, Option<std::string>> offerEpochs;
+    hashmap<UUID, PendingExternalClaim> pendingClaims;
+    hashmap<UUID, Operation*> operations;
+    hashset<UUID> opsToReconcileOnNextUpdateState;
+  };
+
+  void initializeExternalResourceProviders(const Registry& registry);
+  void finalizeExternalResourceProviders();
+
+  process::Future<process::http::Response> externalResourceProviderApi(
+      const process::http::Request& request,
+      const Option<process::http::authentication::Principal>& principal);
+
+  void handleExternalResourceProviderMessage(
+      const process::Future<ResourceProviderMessage>& message);
+
+  void generateExternalOffers();
+  void recoverExternalOfferResources(const Offer* offer, bool advanceCursor);
+  void rescindIncompatibleExternalOffers(
+      Framework* framework,
+      const FrameworkInfo& newInfo);
+
+  void populateExternalNoPrepProviderIds(
+      google::protobuf::RepeatedPtrField<ResourceProviderID>* out) const;
+
+  void allocateReusableExternalResources(const Resources& resources);
+  void recoverReusableExternalResources(const Resources& resources);
+  void reconstructExternalProviderUsedFromNode(const Node* node);
+  void maybeReconcileRecoveredPreDispatchClaims();
+
+  Option<Error> validateTaskExternalResources(const TaskInfo& task) const;
+
+  void startPendingConsumableLaunch(
+      Framework* framework,
+      Node* node,
+      const TaskInfo& task,
+      bool launchExecutor,
+      bool executorAddedToNode,
+      const Resources& nodeConsumed,
+      const Resources& reusableExternalConsumed);
+
+  void resolvePendingConsumableLaunch(
+      const UUID& operationUuid,
+      const OperationStatus& status,
+      const Option<UUID>& statusUuid);
+
+  void maybeAcknowledgeExternalClaim(const UUID& operationUuid);
+
+  void sendExternalReleaseConsumable(
+      const ResourceProviderID& providerId,
+      const Option<FrameworkID>& frameworkId,
+      const Resources& resource,
+      const std::string& claimId,
+      const Option<std::string>& accountingEpoch);
+
+  void acceptExternalOnly(
+      Framework* framework,
+      const Resource::AllocationInfo& allocationInfo,
+      medios::scheduler::Call::Accept&& accept);
+
+  bool tryKillPendingConsumableLaunch(
+      Framework* framework,
+      const TaskID& taskId,
+      const Option<NodeID>& nodeId);
+
+  void abortPendingConsumableLaunchesForNode(
+      const NodeID& nodeId,
+      TaskStatus::Reason reason,
+      const std::string& message);
+
+  void abortPendingConsumableLaunchesForFramework(Framework* framework);
+
+  void releaseOrTransferPendingExecutor(
+      Node* node,
+      const FrameworkID& frameworkId,
+      const ExecutorID& executorId);
+
+  void handleExternalTrackedOperationUpdate(
+      ExternalResourceProviderState& state,
+      const ResourceProviderID& providerId,
+      Operation* operation,
+      UpdateOperationStatusMessage update);
+
+  void handleExternalAcknowledgeOperationStatus(
+      Framework* framework,
+      medios::scheduler::Call::AcknowledgeOperationStatus&& acknowledge);
+
+  bool tryReconcileExternalOperation(
+      Framework* framework,
+      const medios::scheduler::Call::ReconcileOperations::Operation& operation,
+      OperationStatus* outStatus);
+
+  process::Owned<ResourceProviderManager> externalResourceProviderManager;
+  hashmap<
+      ResourceProviderID,
+      medios::resource_provider::registry::ResourceProvider>
+    knownExternalResourceProviders;
+  hashmap<ResourceProviderID, ExternalResourceProviderState>
+    externalResourceProviders;
+  hashmap<OfferID, ResourceProviderID> externalOfferProviders;
+  hashmap<UUID, PendingConsumableLaunch> pendingConsumableLaunches;
+  hashmap<FrameworkID, hashset<std::string>> suppressedExternalRoles;
+  size_t externalOfferFrameworkCursor = 0;
+  bool failoverUnreachableNodeOccurred = false;
+  hashset<std::string> reconciledRecoveredClaimKeys;
 };
 
 

@@ -59,26 +59,24 @@ The internal vocabulary is *NOP — not our problem*. When a feature proposal ar
 
 ## §3. Mechanism for consumables
 
-This principle would be empty if there were no way to model consumable resources in the offered/accepted/consumed loop. There is: the **Resource Provider API**, defined in `include/mesos/resource_provider/resource_provider.proto`, preserved in medios through the strip (STRIP-007, STRIP-008, STRIP-014) interface-only.
+This principle would be empty if there were no way to model consumable resources in the offered/accepted/consumed loop. There is: the **External Resource Provider (ERP) API**, built on `include/medios/resource_provider/resource_provider.proto` and `include/medios/v1/resource_provider/resource_provider.proto`, preserved in medios through the strip (STRIP-007, STRIP-008, STRIP-014) and mounted on the controller at `/api/v1/resource_provider` (`docs/design/ERP-GATE0-PROTOCOL-SPEC.md`).
 
-A Resource Provider is an external process that subscribes to the controller and sends `Call::UPDATE_STATE` carrying the resources it provides, point-in-time. The controller offers those resources to frameworks via the standard offer cycle, allocates them via DRF, decrements on accept. The provider's internal logic — refill, billing top-up, calendar reset, manual operator adjustment — is invisible to the controller. The provider sends the next `UPDATE_STATE` when its state changes; the controller updates its view; the loop continues.
+An External Resource Provider is an out-of-process authority that subscribes to the controller and sends `Call::UPDATE_STATE` carrying `available_for_new_reservations`, point-in-time. The controller advertises those cluster-scoped resources to opted-in frameworks as node-less offers (`Offer` without `node_id`), validates joint acceptance alongside a compute node offer, gates consumable task dispatch on an idempotent `Event::APPLY_OPERATION` (`RESERVE_CONSUMABLE`), and never restores consumable capacity on task exit. Whatever happens inside the provider — partial-spend settlement, window rollover, billing top-up, calendar reset, manual operator adjustment — remains invisible to the controller. When the provider's available balance changes, it sends the next `UPDATE_STATE`; the controller updates its view; the loop continues.
 
-This is the *"new machine joining the cluster"* analogy stated precisely: a Resource Provider advertises what exists right now, the controller takes the advertisement at face value, no questions asked about how that state came to be.
+This is the *"new machine joining the cluster"* analogy stated precisely: a Resource Provider advertises what is available for new reservations right now, and the controller takes that advertisement at face value, no questions asked about how that balance came to be.
 
-Wire-level evidence:
+Wire-level seams (`docs/design/ERP-GATE0-PROTOCOL-SPEC.md`):
 
-- `ResourceProviderInfo` (`mesos.proto:1117`): identifies a provider.
-- `Resource.resource_provider_id` (`mesos.proto:1242`, semantics at `mesos.proto:2629-2638`): a resource without a `node_id` but with a `resource_provider_id` is a provider-scoped resource — cluster-global by construction, not tied to any node.
-- `Call::UPDATE_STATE` (`resource_provider.proto:142-163`): provider-to-controller state advertisement, with `resource_version_uuid` for staleness detection.
-- `Event::APPLY_OPERATION` (`resource_provider.proto:49-69`): controller-to-provider notification that a framework's accept references this provider's resources.
-
-The proto already supports the principle. The medios task is to land an implementation that respects it.
+- `ResourceProviderInfo::ExternalInfo` (`medios.proto`): declares cluster-scoped `REUSABLE` vs `CONSUMABLE` lifecycle, `requires_node_publish`, and optional `accounting_epoch`.
+- `Resource.provider_id` + node-less `Offer` (`medios.proto`): a resource with `provider_id` offered without `node_id` is cluster-scoped by construction, usable with any eligible node via joint `ACCEPT`.
+- `Call::UPDATE_STATE` (`resource_provider.proto`): provider-to-controller advertisement of `available_for_new_reservations`, correlated with applied `operations` and `resource_version_uuid`.
+- `Event::APPLY_OPERATION` (`resource_provider.proto`): controller-to-provider reservation (`RESERVE_CONSUMABLE`) fenced by `controller_id`.
 
 ### §3.1. Worked example — CPU (existing model)
 
 ```
 Node N1 advertises: cpu=4, mem=8GB                  (existing per-node mechanism)
-Controller offers: {framework=F, resources=[cpu=2, mem=4GB]}
+Controller offers: {framework=F, node=N1, resources=[cpu=2, mem=4GB]}
 Framework accepts.
 Controller decrements: N1 now has cpu=2, mem=4GB available.
 Task runs. Task uses 0.3 cpu sustained, 1.2 cpu peak (irrelevant to controller).
@@ -87,40 +85,44 @@ Task ends. Controller increments back: N1 has cpu=4, mem=8GB available.
 
 Reconciliation between declared (2) and actual (0.3-1.2) is the isolator's view, not the scheduler's.
 
-### §3.2. Worked example — Gemini tokens (new model, same loop)
+### §3.2. Worked example — API budget credits (cluster-scoped consumable ERP)
 
 ```
-Provider P1 advertises: gemini_usd=25.00            (new per-provider mechanism)
-Controller offers: {framework=F, resources=[cpu=1, mem=512MB, gemini_usd=0.25]}
-Framework accepts.
-Controller decrements: P1 now has gemini_usd=24.75 available.
-Task runs. Task calls Gemini, actual spend is $0.18 (irrelevant to controller).
-Task ends. Controller does NOT increment back. gemini_usd stays at 24.75.
-Later: P1 sends UPDATE_STATE with gemini_usd=29.75 (refilled by 5.00 per its
-       own internal policy — controller doesn't know why).
-Controller updates its view: P1 has gemini_usd=29.75 available.
+Provider P1 advertises: api_usd=25.00               (cluster-scoped external RP)
+Controller offers:
+  - external offer O_ext: {framework=F, resources=[api_usd=25.00]}
+  - compute offer  O_node: {framework=F, node=N1, resources=[cpu=1, mem=512MB]}
+Framework jointly accepts [O_ext, O_node] for task T requesting api_usd=0.25.
+Controller reserves api_usd=0.25 with P1 (RESERVE_CONSUMABLE) and dispatches T.
+P1 updates available_for_new_reservations: api_usd=24.75.
+Task runs. Actual downstream API spend or partial settlement is handled by P1
+and observability tooling (controller never computes declared-minus-actual drift).
+Task ends. Controller recovers N1's cpu/mem and does NOT increment api_usd.
+Later: P1 sends UPDATE_STATE with api_usd=29.82 (reflecting its own internal
+       settlement or refill policy — controller doesn't know or care why).
+Controller updates its view: P1 has api_usd=29.82 available.
 ```
 
-The 0.07 difference between $0.25 declared and $0.18 actual is the operator's view via provider billing telemetry. The controller never learns it. The 5.00 increment from refill is the provider's internal concern; the controller sees only the resulting balance.
+Any difference between reserved maximum and actual downstream spend is strictly between the workload, the external provider's ledger, and operator billing telemetry. The controller never computes actual usage or drift; it sees only `available_for_new_reservations` via `UPDATE_STATE`. (Note: if a target node disconnects or the controller fails over *before* `RunTaskMessage` is ever dispatched to a node, zero execution occurred; releasing that unlaunched reservation via controller-originated `RELEASE_CONSUMABLE` is pre-dispatch admission rollback, not a post-launch usage refund.)
 
 ---
 
 ## §4. What this principle does NOT do
 
-- It does not preclude observability tools from computing declared-vs-actual drift. They can, against billing exports + task launch records.
+- It does not preclude observability tools or external providers from tracking declared-vs-actual spend internally. Provider internals are out of scope for medios.
 - It does not preclude rate-limiting tasks based on consumption (a framework can choose to delay task launches if it observes high overrun). That is a framework concern, not a scheduler concern.
-- It does not preclude a Resource Provider from internally implementing arbitrary refill policy, calendar windows, multi-tenant sub-pools, or anything else. Provider internals are out of scope for medios.
-- It does not preclude the scheduler from offering a cluster-wide budget across multiple frameworks via DRF. That falls out of the existing allocator without any new code — DRF treats provider-scoped resources identically to node-scoped resources.
+- It does not preclude a Resource Provider from internally implementing arbitrary refill policy, rolling windows, accounting epochs, or partial-reservation release upon settlement, so long as it reports only resulting `available_for_new_reservations` via `UPDATE_STATE`.
+- It does not force draining consumable balances into instantaneous remaining-balance DRF denominators (which distort dominant shares as a finite window drains toward zero). Consumable pools are excluded from instantaneous remaining-balance DRF shares by default while preserving clean policy boundaries for allocation research.
 
 ---
 
 ## §5. Lineage
 
-- **FAC3-0017** (Offer Loop): defines the offered/accepted/consumed primitive for node resources. FAC3-0026 generalizes the same primitive to provider-scoped resources.
+- **FAC3-0017** (Offer Loop): defines the offered/accepted/consumed primitive for node resources. FAC3-0026 generalizes the ownership boundary to external provider-scoped resources.
 - **DR-021** (#42): kept the OCI image execution path through the strip; explicit precedent for keeping abstractions whose impls are stubbed.
 - **STRIP-007** (#28, closed): stripped CSI + Storage Resource Provider impls. Kept the Resource Provider API.
 - **STRIP-008** (#29, closed): kept the Resource Provider framework as an abstract surface even though no Local Resource Providers ship in medios.
-- **STRIP-014** (#62, closed): originally proposed to stub concrete Resource Provider impls. Closed 2026-05-24 as **deferred, not executed** — the project direction after STRIP-008 and the alpha.zero test-port work (#111) was to keep the Resource Provider framework as a real platform seam, not only headers. ~2.8K lines of RP framework code remain in tree (`src/resource_provider/`). The `/api/v1/resource_provider` HTTP endpoint is live on the node (`src/node/node.cpp:801`). This is the lineage-preservation move that makes FAC3-0026 implementable today, with no medios code changes required.
+- **STRIP-014** (#62, closed): originally proposed to stub concrete Resource Provider impls. Closed 2026-05-24 as **deferred, not executed** — ~2.8K lines of RP framework code remain in tree (`src/resource_provider/`), including `ResourceProviderManager`, `ControllerRegistrar`, and `v1::resource_provider::Driver`. Completing cluster-scoped ERPs requires targeted controller/node/proto seams (`docs/design/ERP-GATE0-PROTOCOL-SPEC.md` — mounting `ResourceProviderManager` on the controller, optional `Offer.node_id`/`hostname`, joint `ACCEPT`, and fail-closed reservation gating) rather than zero core code changes, while reusing the preserved `src/resource_provider/` machinery intact.
 - **DR-007** (lineage preservation): when stripping, keep interfaces and call sites; stub the impls; don't excise concepts. This document is what FAC3-0026 cashes in.
 
 ---
@@ -129,9 +131,8 @@ The 0.07 difference between $0.25 declared and $0.18 actual is the operator's vi
 
 This FAC3 is *accepted* when:
 
-- A feature design for consumable resources is in tree and consistent with this principle.
-- The medios audit of STRIP-014's remaining stub bodies has happened (filed as a separate issue) and the result is reflected in the feature doc.
-- At least one Resource Provider implementation (the demo `gemini-tokens-provider`) advertises a consumable resource and the controller offers + decrements it correctly under the offered/accepted/consumed loop.
-- No code in the controller, allocator, or scheduler API references the concept of "actual usage" or attempts reconciliation between declared and actual quantities.
+- The Gate 0 protocol specification (`docs/design/ERP-GATE0-PROTOCOL-SPEC.md`) is in tree and consistent with this principle.
+- Both `REUSABLE` and `CONSUMABLE` External Resource Providers are validated in Medios's deterministic simulation harness (`Sim A` and `Sim B`, epic `#53`, sub-issues `#54`–`#57`) under the offered/accepted/reserved loop without overspend or post-exit consumable restoration.
+- No code in the controller, allocator, or scheduler API computes downstream "actual usage" or reconciles declared vs. actual spend inside the controller's books.
 
-Last item is the load-bearing one. The principle holds when the code refuses to learn what really happened.
+Last item is the load-bearing one. The principle holds when the controller refuses to learn what really happened downstream.

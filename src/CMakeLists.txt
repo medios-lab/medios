@@ -98,6 +98,7 @@ set(MEDIOS_RUNTIME_SOURCES
   controller/stores.cpp
   controller/registrar.cpp
   controller/registry_operations.cpp
+  controller/external_resource_provider.cpp
   controller/validation.cpp
   controller/weights.cpp
   controller/weights_handler.cpp

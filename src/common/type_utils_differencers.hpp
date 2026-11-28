@@ -35,7 +35,7 @@ createFrameworkInfoDifferencer()
   static const ::google::protobuf::Descriptor* descriptor =
     TFrameworkInfo::descriptor();
 
-  CHECK_EQ(13, descriptor->field_count())
+  CHECK_EQ(14, descriptor->field_count())
     << "After adding a field to FrameworkInfo, please make sure "
     << "that FrameworkInfoDifferencer handles this field properly;"
     << "after that, adjust the expected fields count in this check.";
@@ -45,6 +45,8 @@ createFrameworkInfoDifferencer()
 
   differencer->TreatAsSet(descriptor->FindFieldByName("capabilities"));
   differencer->TreatAsSet(descriptor->FindFieldByName("roles"));
+  differencer->TreatAsSet(
+      descriptor->FindFieldByName("external_resource_names"));
   return differencer;
 }
 

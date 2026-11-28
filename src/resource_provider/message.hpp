@@ -75,6 +75,7 @@ struct ResourceProviderMessage
     UUID resourceVersion;
     Resources totalResources;
     hashmap<UUID, Operation> operations;
+    Option<std::string> accountingEpoch = None();
   };
 
   struct UpdateOperationStatus

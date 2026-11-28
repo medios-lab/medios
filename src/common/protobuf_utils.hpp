@@ -680,6 +680,9 @@ struct Capabilities
         case FrameworkInfo::Capability::REGION_AWARE:
           regionAware = true;
           break;
+        case FrameworkInfo::Capability::EXTERNAL_RESOURCES:
+          externalResources = true;
+          break;
       }
     }
   }
@@ -693,6 +696,7 @@ struct Capabilities
   bool multiRole = false;
   bool reservationRefinement = false;
   bool regionAware = false;
+  bool externalResources = false;
 };
 
 
