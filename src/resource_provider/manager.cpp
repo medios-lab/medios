@@ -219,6 +219,7 @@ private:
         ResourceProviderID,
         medios::resource_provider::registry::ResourceProvider>
       known;
+    hashmap<string, ResourceProviderID> admittingExternalNames;
   } resourceProviders;
 
   struct Metrics
@@ -355,6 +356,38 @@ Future<http::Response> ResourceProviderManagerProcess::api(
               return BadRequest(
                   "External resource provider must specify REUSABLE or "
                   "CONSUMABLE lifecycle");
+            }
+            if (rpInfo.name().empty() ||
+                rpInfo.name().find('/') != string::npos) {
+              return BadRequest(
+                  "External resource provider name must be non-empty and "
+                  "must not contain '/'");
+            }
+            if (this->resourceProviders.admittingExternalNames.contains(
+                    rpInfo.name())) {
+              const ResourceProviderID& admittingId =
+                this->resourceProviders.admittingExternalNames.at(
+                    rpInfo.name());
+              if (!rpInfo.has_id() || rpInfo.id() != admittingId) {
+                return BadRequest(
+                    "External resource provider name '" + rpInfo.name() +
+                    "' is already being registered by provider " +
+                    stringify(admittingId));
+              }
+            }
+            foreachpair (
+                const ResourceProviderID& knownId,
+                const medios::resource_provider::registry::ResourceProvider&
+                  knownRp,
+                this->resourceProviders.known) {
+              if (knownRp.has_external_lifecycle() &&
+                  knownRp.name() == rpInfo.name() &&
+                  (!rpInfo.has_id() || rpInfo.id() != knownId)) {
+                return BadRequest(
+                    "External resource provider name '" + rpInfo.name() +
+                    "' is already registered by provider " +
+                    stringify(knownId));
+              }
             }
           } else if (rpInfo.has_external()) {
             return BadRequest(
@@ -885,6 +918,13 @@ void ResourceProviderManagerProcess::subscribe(
     }
   }
 
+  if (resourceProvider->info.has_external() &&
+      !resourceProvider->info.name().empty()) {
+    resourceProviders.admittingExternalNames.put(
+        resourceProvider->info.name(),
+        resourceProvider->info.id());
+  }
+
   admitResourceProvider.onAny(defer(
       self(),
       &ResourceProviderManagerProcess::_subscribe,
@@ -897,6 +937,11 @@ void ResourceProviderManagerProcess::_subscribe(
     const Future<bool>& admitResourceProvider,
     Owned<ResourceProvider> resourceProvider)
 {
+  if (resourceProvider->info.has_external()) {
+    resourceProviders.admittingExternalNames.erase(
+        resourceProvider->info.name());
+  }
+
   if (!admitResourceProvider.isReady()) {
     LOG(INFO)
       << "Not subscribing resource provider " << resourceProvider->info.id()

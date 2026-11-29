@@ -2373,6 +2373,7 @@ void HierarchicalAllocatorProcess::__generateOffers()
   //   (2) For unreserved resources on the node, allocate these
   //       to a framework of any role.
   hashmap<FrameworkID, hashmap<string, hashmap<NodeID, Resources>>> offerable;
+  vector<FrameworkID> offerOrder;
 
   // NOTE: This function can operate on a small subset of
   // `allocationCandidates`, we have to make sure that we don't
@@ -2678,6 +2679,9 @@ void HierarchicalAllocatorProcess::__generateOffers()
 
         toOffer.allocate(role);
 
+        if (!offerable.contains(frameworkId)) {
+          offerOrder.push_back(frameworkId);
+        }
         offerable[frameworkId][role][nodeId] += toOffer;
         offeredSharedResources[nodeId] += toOffer.shared();
 
@@ -2834,6 +2838,9 @@ void HierarchicalAllocatorProcess::__generateOffers()
 
         toOffer.allocate(role);
 
+        if (!offerable.contains(frameworkId)) {
+          offerOrder.push_back(frameworkId);
+        }
         offerable[frameworkId][role][nodeId] += toOffer;
         offeredSharedResources[nodeId] += toOffer.shared();
 
@@ -2869,8 +2876,10 @@ void HierarchicalAllocatorProcess::__generateOffers()
   if (offerable.empty()) {
     VLOG(2) << "No allocations performed";
   } else {
-    // Now offer the resources to each framework.
-    foreachkey (const FrameworkID& frameworkId, offerable) {
+    // Invoke `offerCallback` in deterministic DRF allocation order rather than
+    // `hashmap` bucket order so lower-share frameworks receive co-offered
+    // external pools ahead of higher-share frameworks in multi-node batches.
+    foreach (const FrameworkID& frameworkId, offerOrder) {
       offerCallback(frameworkId, offerable.at(frameworkId));
     }
   }

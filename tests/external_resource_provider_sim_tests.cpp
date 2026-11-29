@@ -15,18 +15,15 @@
 // limitations under the License.
 
 // Simulation suite (Sim B) verifying External Resource Providers v2
-// behavioral properties P1 through P10 against the real Controller,
-// HierarchicalDRFAllocator, ResourceProviderManager, and Node under a
-// paused clock.
+// behavioral properties P1 through P10 and Generation G02 behavioral scenarios
+// S01 through S06 against the real Controller, HierarchicalDRFAllocator,
+// ExternalResourceCoordinator, ResourceProviderManager, and Node.
 
-#include <atomic>
-#include <deque>
-#include <functional>
-#include <memory>
+#include <map>
 #include <mutex>
-#include <queue>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -38,59 +35,52 @@
 #include <medios/v1/scheduler.hpp>
 
 #include <process/clock.hpp>
-#include <process/defer.hpp>
 #include <process/future.hpp>
 #include <process/gmock.hpp>
 #include <process/gtest.hpp>
 #include <process/http.hpp>
 #include <process/owned.hpp>
-#include <process/process.hpp>
 
 #include <stout/duration.hpp>
-#include <stout/hashmap.hpp>
-#include <stout/hashset.hpp>
+#include <stout/foreach.hpp>
+#include <stout/json.hpp>
 #include <stout/option.hpp>
+#include <stout/os.hpp>
+#include <stout/path.hpp>
+#include <stout/protobuf.hpp>
 #include <stout/stringify.hpp>
+#include <stout/strings.hpp>
 #include <stout/uuid.hpp>
 
 #include "common/http.hpp"
-#include "common/protobuf_utils.hpp"
-
 #include "controller/controller.hpp"
 #include "controller/detector/standalone.hpp"
 #include "controller/flags.hpp"
-
-#include "internal/devolve.hpp"
 #include "internal/evolve.hpp"
-
-#include "resource_provider/detector.hpp"
-
+#include "resource_provider/external_ledger.hpp"
 #include "tests/containerizer.hpp"
+#include "tests/external_resource_provider_test_helpers.hpp"
 #include "tests/medios.hpp"
 
 using medios::controller::detector::StandaloneControllerDetector;
-
-using medios::internal::ConstantEndpointDetector;
-using medios::internal::EndpointDetector;
+using medios::resource_provider::ExternalConsumableLedger;
 
 using process::Clock;
 using process::Future;
 using process::Owned;
-using process::PID;
 using process::Promise;
 using process::UPID;
 
-using std::deque;
+using std::map;
 using std::mutex;
 using std::pair;
-using std::queue;
 using std::set;
-using std::shared_ptr;
 using std::string;
 using std::vector;
 
 using testing::_;
 using testing::AtMost;
+using testing::DoAll;
 using testing::Return;
 
 namespace medios {
@@ -99,1129 +89,84 @@ namespace tests {
 
 namespace mv1 = ::medios::v1;
 
+using erp_test::basicAuthHeaders;
+using erp_test::createExecId;
+using erp_test::ProgrammableExternalScheduler;
+using erp_test::ScopedProcess;
+using erp_test::SimExternalPool;
+using erp_test::ZeroBufferExternalScheduler;
+
 namespace {
 
 ExecutorID createExecutorId(const string& value)
 {
-  ExecutorID id;
-  id.set_value(value);
-  return id;
+  return createExecId(value);
 }
 
-// Dynamic endpoint detector so simulated external pools can reconnect across
-// Controller failovers when `appoint()` updates the leader PID.
-class MutableEndpointDetector : public EndpointDetector
+void drainIo()
 {
-public:
-  explicit MutableEndpointDetector(const UPID& controllerPid)
-  {
-    appoint(controllerPid);
-  }
+  os::sleep(Milliseconds(25));
+  Clock::settle();
+}
 
-  void appoint(const UPID& controllerPid)
-  {
-    std::lock_guard<mutex> lock(mutex_);
-    currentUrl_ = process::http::URL(
-        "http",
-        controllerPid.address.ip,
-        controllerPid.address.port,
-        controllerPid.id + "/api/v1/resource_provider");
-
-    for (Promise<Option<process::http::URL>>& waiter : waiters_) {
-      waiter.set(currentUrl_);
-    }
-    waiters_.clear();
-  }
-
-  Future<Option<process::http::URL>> detect(
-      const Option<process::http::URL>& previous) override
-  {
-    std::lock_guard<mutex> lock(mutex_);
-    const bool changed =
-      previous.isSome() != currentUrl_.isSome() ||
-      (previous.isSome() &&
-       stringify(previous.get()) != stringify(currentUrl_.get()));
-    if (changed) {
-      return currentUrl_;
-    }
-
-    waiters_.emplace_back();
-    return waiters_.back().future();
-  }
-
-private:
-  mutex mutex_;
-  Option<process::http::URL> currentUrl_;
-  deque<Promise<Option<process::http::URL>>> waiters_;
-};
-
-
-// In-process external pool client speaking the real HTTP v1 resource_provider
-// protocol against `/api/v1/resource_provider` on the Controller.
-class SimExternalPool : public process::Process<SimExternalPool>
+void maybeWriteG02Evidence(const string& scenarioId, const JSON::Object& doc)
 {
-public:
-  struct ClaimRecord
-  {
-    string claimId;
-    string epoch;
-    double reserved = 0.0;
-    double spent = 0.0;
-    bool released = false;
-  };
-
-  SimExternalPool(
-      const string& name,
-      const string& resourceName,
-      mv1::ResourceProviderInfo::ExternalInfo::Lifecycle lifecycle,
-      double initialCapacity,
-      const Option<string>& initialEpoch,
-      const vector<pair<string, string>>& requiredNodeAttributes = {})
-    : ProcessBase(process::ID::generate("sim-external-pool")),
-      resourceName_(resourceName),
-      lifecycle_(lifecycle),
-      grossCapacity_(initialCapacity),
-      epoch_(initialEpoch),
-      resourceVersion_(id::UUID::random())
-  {
-    info_.set_type("org.medios.rp.external.sim");
-    info_.set_name(name);
-    mv1::ResourceProviderInfo::ExternalInfo* ext = info_.mutable_external();
-    ext->set_lifecycle(lifecycle);
-    ext->set_requires_node_publish(false);
-    if (initialEpoch.isSome()) {
-      ext->set_accounting_epoch(initialEpoch.get());
-    }
-    for (const auto& kv : requiredNodeAttributes) {
-      mv1::Attribute* attr = ext->add_required_node_attributes();
-      attr->set_name(kv.first);
-      attr->set_type(mv1::Value::TEXT);
-      attr->mutable_text()->set_value(kv.second);
-    }
+  const Option<string> envDir = os::getenv("G02_EVIDENCE_DIR");
+  if (envDir.isNone() || envDir->empty()) {
+    return;
   }
-
-  void connectTo(const UPID& controllerPid)
-  {
-    process::dispatch(self(), &Self::_connectTo, controllerPid);
-  }
-
-  Future<mv1::ResourceProviderID> subscribed()
-  {
-    return process::dispatch(self(), &Self::_subscribed);
-  }
-
-  Future<string> controllerId()
-  {
-    return process::dispatch(self(), &Self::_controllerId);
-  }
-
-  Future<double> availableCapacity()
-  {
-    return process::dispatch(self(), &Self::_availableCapacity);
-  }
-
-  Future<size_t> activeClaimCount()
-  {
-    return process::dispatch(self(), &Self::_activeClaimCount);
-  }
-
-  Future<size_t> releaseCount()
-  {
-    return process::dispatch(self(), &Self::_releaseCount);
-  }
-
-  Future<Nothing> setFailReservations(
-      bool fail,
-      const string& reason = "Simulated quota rejection")
-  {
-    return process::dispatch(self(), &Self::_setFailReservations, fail, reason);
-  }
-
-  Future<Nothing> setHoldReservations(bool hold)
-  {
-    return process::dispatch(self(), &Self::_setHoldReservations, hold);
-  }
-
-  Future<Nothing> waitForHeldReservation()
-  {
-    return process::dispatch(self(), &Self::_waitForHeldReservation);
-  }
-
-  Future<Nothing> updateCapacity(double newGrossCapacity)
-  {
-    return process::dispatch(self(), &Self::_updateCapacity, newGrossCapacity);
-  }
-
-  Future<Nothing> settleClaim(const string& claimId, double actualSpent)
-  {
-    return process::dispatch(self(), &Self::_settleClaim, claimId, actualSpent);
-  }
-
-  Future<Nothing> rolloverEpoch(
-      const string& newEpoch,
-      double newGrossCapacity)
-  {
-    return process::dispatch(
-        self(), &Self::_rolloverEpoch, newEpoch, newGrossCapacity);
-  }
-
-  // Injects a completed operation into the provider's state before reconnect
-  // to simulate a prior-leader reservation whose ACK was lost across failover.
-  Future<Nothing> seedUnackedFinishedClaim(
-      const id::UUID& opUuid,
-      const string& claimId,
-      double amount)
-  {
-    return process::dispatch(
-        self(), &Self::_seedUnackedFinishedClaim, opUuid, claimId, amount);
-  }
-
-  // Directly tests stale controller_id fencing against the provider's handler.
-  bool acceptsControllerId(const string& candidateControllerId)
-  {
-    return process::dispatch(
-        self(), &Self::_acceptsControllerId, candidateControllerId).get();
-  }
-
-protected:
-  void finalize() override
-  {
-    driver_.reset();
-  }
-
-private:
-  void _connectTo(const UPID& controllerPid)
-  {
-    subscribedPromise_.reset(new Promise<mv1::ResourceProviderID>());
-
-    if (detector_ != nullptr) {
-      detector_->appoint(controllerPid);
-      return;
-    }
-
-    const string authBasic =
-      "Basic " +
-      base64::encode(
-          DEFAULT_CREDENTIAL.principal() + ":" + DEFAULT_CREDENTIAL.secret());
-
-    detector_ = new MutableEndpointDetector(controllerPid);
-    driver_.reset(new mv1::resource_provider::Driver(
-        Owned<EndpointDetector>(detector_),
-        ContentType::PROTOBUF,
-        process::defer(self(), &Self::onConnected),
-        process::defer(self(), &Self::onDisconnected),
-        process::defer(self(), &Self::onEvents, lambda::_1),
-        authBasic));
-    driver_->start();
-  }
-
-  Future<mv1::ResourceProviderID> _subscribed()
-  {
-    if (subscribedPromise_.get() == nullptr) {
-      subscribedPromise_.reset(new Promise<mv1::ResourceProviderID>());
-    }
-    return subscribedPromise_->future();
-  }
-
-  Future<string> _controllerId()
-  {
-    return boundControllerId_.getOrElse("");
-  }
-
-  double computeAvailable() const
-  {
-    if (lifecycle_ == mv1::ResourceProviderInfo::ExternalInfo::REUSABLE) {
-      return grossCapacity_;
-    }
-
-    double committed = 0.0;
-    foreachvalue (const ClaimRecord& claim, claims_) {
-      if (epoch_.isNone() || claim.epoch == epoch_.get()) {
-        if (claim.released) {
-          committed += claim.spent;
-        } else {
-          committed += claim.reserved;
-        }
-      }
-    }
-    return std::max(0.0, grossCapacity_ - committed);
-  }
-
-  Future<double> _availableCapacity()
-  {
-    return computeAvailable();
-  }
-
-  Future<size_t> _activeClaimCount()
-  {
-    size_t count = 0;
-    foreachvalue (const ClaimRecord& claim, claims_) {
-      if (!claim.released) {
-        ++count;
-      }
-    }
-    return count;
-  }
-
-  Future<size_t> _releaseCount()
-  {
-    return releaseCount_;
-  }
-
-  Nothing _setFailReservations(bool fail, const string& reason)
-  {
-    failReservations_ = fail;
-    failReason_ = reason;
-    return Nothing();
-  }
-
-  Nothing _setHoldReservations(bool hold)
-  {
-    holdReservations_ = hold;
-    return Nothing();
-  }
-
-  Future<Nothing> _waitForHeldReservation()
-  {
-    if (hasHeldReservation_) {
-      return Nothing();
-    }
-    if (heldReservationPromise_.get() == nullptr) {
-      heldReservationPromise_.reset(new Promise<Nothing>());
-    }
-    return heldReservationPromise_->future();
-  }
-
-  Nothing _updateCapacity(double newGrossCapacity)
-  {
-    grossCapacity_ = newGrossCapacity;
-    resourceVersion_ = id::UUID::random();
-    if (isSubscribed_) {
-      sendUpdateState();
-    }
-    return Nothing();
-  }
-
-  Nothing _settleClaim(const string& claimId, double actualSpent)
-  {
-    if (!claims_.contains(claimId)) {
-      return Nothing();
-    }
-
-    ClaimRecord& claim = claims_.at(claimId);
-    claim.spent = std::min(claim.reserved, std::max(0.0, actualSpent));
-    claim.released = true;
-    resourceVersion_ = id::UUID::random();
-    if (isSubscribed_) {
-      sendUpdateState();
-    }
-    return Nothing();
-  }
-
-  Nothing _rolloverEpoch(const string& newEpoch, double newGrossCapacity)
-  {
-    epoch_ = newEpoch;
-    info_.mutable_external()->set_accounting_epoch(newEpoch);
-    grossCapacity_ = newGrossCapacity;
-    resourceVersion_ = id::UUID::random();
-    if (isSubscribed_) {
-      sendUpdateState();
-    }
-    return Nothing();
-  }
-
-  Nothing _seedUnackedFinishedClaim(
-      const id::UUID& opUuid,
-      const string& claimId,
-      double amount)
-  {
-    ClaimRecord rec;
-    rec.claimId = claimId;
-    rec.epoch = epoch_.getOrElse("");
-    rec.reserved = amount;
-    claims_.put(claimId, rec);
-
-    mv1::Operation op;
-    op.mutable_info()->set_type(mv1::Offer::Operation::RESERVE_CONSUMABLE);
-    op.mutable_info()->mutable_reserve_consumable()->set_claim_id(claimId);
-    if (epoch_.isSome()) {
-      op.mutable_info()->mutable_reserve_consumable()->set_accounting_epoch(
-          epoch_.get());
-    }
-    op.mutable_uuid()->set_value(opUuid.toBytes());
-
-    mv1::OperationStatus* status = op.mutable_latest_status();
-    status->set_state(mv1::OPERATION_FINISHED);
-    status->mutable_uuid()->set_value(id::UUID::random().toBytes());
-    if (info_.has_id()) {
-      status->mutable_resource_provider_id()->CopyFrom(info_.id());
-    }
-    op.add_statuses()->CopyFrom(*status);
-
-    unackedOps_.put(opUuid, op);
-    return Nothing();
-  }
-
-  bool _acceptsControllerId(const string& candidateControllerId)
-  {
-    return boundControllerId_.isSome() &&
-           boundControllerId_.get() == candidateControllerId;
-  }
-
-  void onConnected()
-  {
-    mv1::resource_provider::Call call;
-    call.set_type(mv1::resource_provider::Call::SUBSCRIBE);
-    call.mutable_subscribe()->mutable_resource_provider_info()->CopyFrom(info_);
-    driver_->send(call);
-  }
-
-  void onDisconnected()
-  {
-    isSubscribed_ = false;
-  }
-
-  void onEvents(const queue<mv1::resource_provider::Event>& events)
-  {
-    queue<mv1::resource_provider::Event> q = events;
-    while (!q.empty()) {
-      const mv1::resource_provider::Event& event = q.front();
-      switch (event.type()) {
-        case mv1::resource_provider::Event::SUBSCRIBED: {
-          info_.mutable_id()->CopyFrom(event.subscribed().provider_id());
-          if (event.subscribed().has_controller_id()) {
-            boundControllerId_ = event.subscribed().controller_id();
-          }
-          isSubscribed_ = true;
-
-          // Ensure provider_id is stamped on any seeded unacked operations.
-          foreachvalue (mv1::Operation& op, unackedOps_) {
-            op.mutable_latest_status()->mutable_resource_provider_id()->CopyFrom(
-                info_.id());
-            for (int i = 0; i < op.statuses_size(); ++i) {
-              op.mutable_statuses(i)->mutable_resource_provider_id()->CopyFrom(
-                  info_.id());
-            }
-          }
-
-          sendUpdateState();
-          if (subscribedPromise_.get() != nullptr &&
-              subscribedPromise_->future().isPending()) {
-            subscribedPromise_->set(info_.id());
-          }
-          break;
-        }
-
-        case mv1::resource_provider::Event::APPLY_OPERATION: {
-          handleApplyOperation(event.apply_operation());
-          break;
-        }
-
-        case mv1::resource_provider::Event::ACKNOWLEDGE_OPERATION_STATUS: {
-          Try<id::UUID> opUuid = id::UUID::fromBytes(
-              event.acknowledge_operation_status().operation_uuid().value());
-          if (opUuid.isSome()) {
-            unackedOps_.erase(opUuid.get());
-          }
-          break;
-        }
-
-        case mv1::resource_provider::Event::RECONCILE_OPERATIONS: {
-          handleReconcileOperations(event.reconcile_operations());
-          break;
-        }
-
-        case mv1::resource_provider::Event::PUBLISH_RESOURCES:
-        case mv1::resource_provider::Event::TEARDOWN:
-        case mv1::resource_provider::Event::UNKNOWN:
-          break;
-      }
-      q.pop();
-    }
-  }
-
-  mv1::Resource buildPoolResource(double value) const
-  {
-    mv1::Resource r;
-    r.set_name(resourceName_);
-    r.set_type(mv1::Value::SCALAR);
-    r.mutable_scalar()->set_value(value);
-    r.mutable_provider_id()->CopyFrom(info_.id());
-    return r;
-  }
-
-  void sendUpdateState()
-  {
-    CHECK(info_.has_id());
-
-    mv1::resource_provider::Call call;
-    call.set_type(mv1::resource_provider::Call::UPDATE_STATE);
-    call.mutable_resource_provider_id()->CopyFrom(info_.id());
-
-    mv1::resource_provider::Call::UpdateState* update =
-      call.mutable_update_state();
-    update->mutable_resource_version_uuid()->set_value(
-        resourceVersion_.toBytes());
-    if (epoch_.isSome()) {
-      update->set_accounting_epoch(epoch_.get());
-    }
-
-    const double avail = computeAvailable();
-    if (avail > 0.0) {
-      update->add_resources()->CopyFrom(buildPoolResource(avail));
-    }
-
-    foreachvalue (const mv1::Operation& op, unackedOps_) {
-      update->add_operations()->CopyFrom(op);
-    }
-
-    driver_->send(call);
-  }
-
-  void handleApplyOperation(
-      const mv1::resource_provider::Event::ApplyOperation& apply)
-  {
-    // Enforce controller_id fencing (`P10`).
-    if (apply.has_controller_id() &&
-        boundControllerId_.isSome() &&
-        apply.controller_id() != boundControllerId_.get()) {
-      return;
-    }
-
-    const mv1::Offer::Operation& opInfo = apply.info();
-    const Try<id::UUID> opUuid =
-      id::UUID::fromBytes(apply.operation_uuid().value());
-    CHECK_SOME(opUuid);
-
-    if (holdReservations_ &&
-        opInfo.type() == mv1::Offer::Operation::RESERVE_CONSUMABLE) {
-      hasHeldReservation_ = true;
-      if (heldReservationPromise_.get() != nullptr &&
-          heldReservationPromise_->future().isPending()) {
-        heldReservationPromise_->set(Nothing());
-      }
-      return;
-    }
-
-    mv1::OperationState resultState = mv1::OPERATION_FINISHED;
-    string message;
-
-    if (opInfo.type() == mv1::Offer::Operation::RESERVE_CONSUMABLE) {
-      const auto& reserve = opInfo.reserve_consumable();
-      const string& claimId = reserve.claim_id();
-      const string opEpoch = reserve.has_accounting_epoch()
-        ? reserve.accounting_epoch()
-        : string("");
-
-      double requested = 0.0;
-      foreach (const mv1::Resource& r, reserve.resources()) {
-        requested += r.scalar().value();
-      }
-
-      if (failReservations_) {
-        resultState = mv1::OPERATION_FAILED;
-        message = failReason_;
-      } else if (epoch_.isSome() && opEpoch != epoch_.get()) {
-        resultState = mv1::OPERATION_DROPPED;
-        message = "Stale accounting_epoch";
-      } else if (!claims_.contains(claimId)) {
-        if (computeAvailable() + 1e-9 < requested) {
-          resultState = mv1::OPERATION_FAILED;
-          message = "Insufficient consumable capacity";
-        } else {
-          ClaimRecord rec;
-          rec.claimId = claimId;
-          rec.epoch = opEpoch;
-          rec.reserved = requested;
-          claims_.put(claimId, rec);
-          resourceVersion_ = id::UUID::random();
-        }
-      }
-    } else if (opInfo.type() == mv1::Offer::Operation::RELEASE_CONSUMABLE) {
-      const auto& release = opInfo.release_consumable();
-      const string& claimId = release.claim_id();
-      ++releaseCount_;
-
-      if (claims_.contains(claimId) && !claims_.at(claimId).released) {
-        claims_.at(claimId).spent = 0.0;
-        claims_.at(claimId).released = true;
-        resourceVersion_ = id::UUID::random();
-      }
-    }
-
-    const id::UUID statusUuid = id::UUID::random();
-
-    mv1::Operation record;
-    record.mutable_info()->CopyFrom(opInfo);
-    if (apply.has_framework_id()) {
-      record.mutable_framework_id()->CopyFrom(apply.framework_id());
-    }
-    record.mutable_uuid()->set_value(opUuid->toBytes());
-
-    mv1::OperationStatus* latest = record.mutable_latest_status();
-    latest->set_state(resultState);
-    if (!message.empty()) {
-      latest->set_message(message);
-    }
-    latest->mutable_uuid()->set_value(statusUuid.toBytes());
-    latest->mutable_resource_provider_id()->CopyFrom(info_.id());
-    record.add_statuses()->CopyFrom(*latest);
-
-    unackedOps_.put(opUuid.get(), record);
-
-    if (resultState == mv1::OPERATION_FINISHED) {
-      // Send updated resource total first so `reflectedInUpdateState` and
-      // `onClaimStatus` converge deterministically.
-      sendUpdateState();
-    }
-
-    mv1::resource_provider::Call statusCall;
-    statusCall.set_type(mv1::resource_provider::Call::UPDATE_OPERATION_STATUS);
-    statusCall.mutable_resource_provider_id()->CopyFrom(info_.id());
-
-    auto* update = statusCall.mutable_update_operation_status();
-    if (apply.has_framework_id()) {
-      update->mutable_framework_id()->CopyFrom(apply.framework_id());
-    }
-    update->mutable_operation_uuid()->CopyFrom(apply.operation_uuid());
-    update->mutable_status()->CopyFrom(*latest);
-    update->mutable_latest_status()->CopyFrom(*latest);
-
-    driver_->send(statusCall);
-  }
-
-  void handleReconcileOperations(
-      const mv1::resource_provider::Event::ReconcileOperations& reconcile)
-  {
-    foreach (const mv1::UUID& wireUuid, reconcile.operation_uuids()) {
-      Try<id::UUID> opUuid = id::UUID::fromBytes(wireUuid.value());
-      if (opUuid.isError()) {
-        continue;
-      }
-
-      mv1::resource_provider::Call statusCall;
-      statusCall.set_type(mv1::resource_provider::Call::UPDATE_OPERATION_STATUS);
-      statusCall.mutable_resource_provider_id()->CopyFrom(info_.id());
-
-      auto* update = statusCall.mutable_update_operation_status();
-      update->mutable_operation_uuid()->CopyFrom(wireUuid);
-
-      if (unackedOps_.contains(opUuid.get())) {
-        const mv1::Operation& op = unackedOps_.at(opUuid.get());
-        if (op.has_framework_id()) {
-          update->mutable_framework_id()->CopyFrom(op.framework_id());
-        }
-        update->mutable_status()->CopyFrom(op.latest_status());
-        update->mutable_latest_status()->CopyFrom(op.latest_status());
-      } else {
-        mv1::OperationStatus* unknown = update->mutable_status();
-        unknown->set_state(mv1::OPERATION_UNKNOWN);
-        unknown->mutable_resource_provider_id()->CopyFrom(info_.id());
-        update->mutable_latest_status()->CopyFrom(*unknown);
-      }
-
-      driver_->send(statusCall);
-    }
-  }
-
-  mv1::ResourceProviderInfo info_;
-  const string resourceName_;
-  const mv1::ResourceProviderInfo::ExternalInfo::Lifecycle lifecycle_;
-  double grossCapacity_;
-  Option<string> epoch_;
-  id::UUID resourceVersion_;
-  Option<string> boundControllerId_;
-  bool isSubscribed_ = false;
-
-  bool failReservations_ = false;
-  string failReason_;
-  bool holdReservations_ = false;
-  bool hasHeldReservation_ = false;
-  Owned<Promise<Nothing>> heldReservationPromise_;
-
-  hashmap<string, ClaimRecord> claims_;
-  hashmap<id::UUID, mv1::Operation> unackedOps_;
-  size_t releaseCount_ = 0;
-
-  MutableEndpointDetector* detector_ = nullptr;
-  Owned<mv1::resource_provider::Driver> driver_;
-  Owned<Promise<mv1::ResourceProviderID>> subscribedPromise_;
-};
-
-
-// RAII guard ensuring spawned libprocess actors are terminated and waited
-// before stack destruction even if an assertion returns early.
-template <typename T>
-class ScopedProcess
+  CHECK_SOME(os::mkdir(envDir.get()));
+  CHECK_SOME(
+      os::write(path::join(envDir.get(), scenarioId + ".json"),
+                stringify(doc) + "\n"));
+}
+
+mv1::Resources carveTaskBundle(
+    const mv1::Offer& nodeOffer,
+    const vector<const mv1::Offer*>& extOffers,
+    const vector<pair<string, double>>& nodeScalars,
+    const vector<std::tuple<string, string, double>>& extProviderSlices)
 {
-public:
-  explicit ScopedProcess(T* process) : process_(process)
-  {
-    process::spawn(process_);
-  }
-
-  ~ScopedProcess()
-  {
-    stop();
-  }
-
-  void stop()
-  {
-    if (process_ != nullptr) {
-      process::terminate(process_);
-      process::wait(process_);
-      process_ = nullptr;
-    }
-  }
-
-private:
-  T* process_;
-};
-
-
-// Zero-cross-event-buffer scheduler (`P2`): inspects each `Event::OFFERS`
-// strictly in isolation, launches one task if the single event contains the
-// full required compute + external bundle, or declines every offer in the
-// event immediately. Never retains any offer across events.
-class ZeroBufferExternalScheduler
-  : public process::Process<ZeroBufferExternalScheduler>
-{
-public:
-  struct DemandSpec
-  {
-    string role = "*";
-    vector<pair<string, double>> scalarRequirements;
-    vector<string> externalResourceNames;
-    Option<string> executorId;
-    bool enableExternalCapability = true;
-    bool enableGpuCapability = false;
-    bool ignoreOffers = false; // Simulates a hung scheduler (`A3`).
-    bool retryDropped = true;
-    size_t targetTasks = 1;
-  };
-
-  ZeroBufferExternalScheduler(
-      const string& name,
-      const string& controllerAddress,
-      const DemandSpec& spec)
-    : ProcessBase(process::ID::generate("zero-buffer-sched")),
-      name_(name),
-      controllerAddress_(controllerAddress),
-      spec_(spec)
-  {
-    frameworkInfo_.set_user(os::user().get());
-    frameworkInfo_.set_name(name);
-    frameworkInfo_.set_principal(DEFAULT_CREDENTIAL.principal());
-    frameworkInfo_.add_roles(spec.role);
-    frameworkInfo_.add_capabilities()->set_type(
-        mv1::FrameworkInfo::Capability::MULTI_ROLE);
-    frameworkInfo_.add_capabilities()->set_type(
-        mv1::FrameworkInfo::Capability::PARTITION_AWARE);
-    frameworkInfo_.add_capabilities()->set_type(
-        mv1::FrameworkInfo::Capability::RESERVATION_REFINEMENT);
-
-    if (spec.enableExternalCapability) {
-      frameworkInfo_.add_capabilities()->set_type(
-          mv1::FrameworkInfo::Capability::EXTERNAL_RESOURCES);
-    }
-    if (spec.enableGpuCapability) {
-      frameworkInfo_.add_capabilities()->set_type(
-          mv1::FrameworkInfo::Capability::GPU_RESOURCES);
-    }
-
-    for (const string& extName : spec.externalResourceNames) {
-      frameworkInfo_.add_external_resource_names(extName);
-    }
-
-    if (!spec.scalarRequirements.empty()) {
-      mv1::OfferFilters roleFilters;
-      mv1::OfferFilters::ResourceQuantities* rq =
-        roleFilters.mutable_min_allocatable_resources()->add_quantities();
-      for (const auto& req : spec.scalarRequirements) {
-        mv1::Value::Scalar scalar;
-        scalar.set_value(req.second);
-        (*rq->mutable_quantities())[req.first] = scalar;
-      }
-      (*frameworkInfo_.mutable_offer_filters())[spec.role] = roleFilters;
-    }
-  }
-
-  Future<mv1::FrameworkID> subscribed()
-  {
-    return subscribedPromise_.future();
-  }
-
-  Future<Nothing> completedAllTasks()
-  {
-    return completedPromise_.future();
-  }
-
-  Future<mv1::TaskStatus> nextTerminalOrDroppedStatus()
-  {
-    return process::dispatch(self(), &Self::_nextTerminalOrDroppedStatus);
-  }
-
-  Future<Nothing> nextOfferEvent()
-  {
-    return process::dispatch(self(), &Self::_nextOfferEvent);
-  }
-
-  Future<mv1::OfferID> nextRescind()
-  {
-    return process::dispatch(self(), &Self::_nextRescind);
-  }
-
-  Future<Nothing> teardown()
-  {
-    return process::dispatch(self(), &Self::_teardown);
-  }
-
-  size_t offerEventsReceived() const { return offerEvents_.load(); }
-  size_t partialOfferEventsReceived() const { return partialEvents_.load(); }
-  size_t rescindedCount() const { return rescindedCount_.load(); }
-  size_t finishedCount() const { return finishedCount_.load(); }
-  size_t droppedCount() const { return droppedCount_.load(); }
-  size_t errorCount() const { return errorCount_.load(); }
-
-  string debugSummary() const
-  {
-    return "finished=" + stringify(finishedCount_.load()) +
-           ",dropped=" + stringify(droppedCount_.load()) +
-           ",errors=" + stringify(errorCount_.load()) +
-           ",offers=" + stringify(offerEvents_.load()) +
-           ",partial=" + stringify(partialEvents_.load()) +
-           ",rescinded=" + stringify(rescindedCount_.load());
-  }
-
-protected:
-  void initialize() override
-  {
-    mv1::Credential cred;
-    cred.set_principal(DEFAULT_CREDENTIAL.principal());
-    cred.set_secret(DEFAULT_CREDENTIAL.secret());
-
-    medios_.reset(new mv1::scheduler::Medios(
-        controllerAddress_,
-        ContentType::PROTOBUF,
-        process::defer(self(), &Self::onConnected),
-        process::defer(self(), &Self::onDisconnected),
-        process::defer(self(), &Self::onEvents, lambda::_1),
-        cred));
-  }
-
-  void finalize() override
-  {
-    medios_.reset();
-  }
-
-private:
-  Future<mv1::TaskStatus> _nextTerminalOrDroppedStatus()
-  {
-    if (!terminalStatuses_.empty()) {
-      mv1::TaskStatus front = terminalStatuses_.front();
-      terminalStatuses_.pop_front();
-      return front;
-    }
-
-    terminalWaiters_.emplace_back();
-    return terminalWaiters_.back().future();
-  }
-
-  Future<Nothing> _nextOfferEvent()
-  {
-    if (unclaimedOfferEvents_ > 0) {
-      --unclaimedOfferEvents_;
-      return Nothing();
-    }
-
-    offerWaiters_.emplace_back();
-    return offerWaiters_.back().future();
-  }
-
-  Future<mv1::OfferID> _nextRescind()
-  {
-    if (!rescindedOffers_.empty()) {
-      mv1::OfferID front = rescindedOffers_.front();
-      rescindedOffers_.pop_front();
-      return front;
-    }
-
-    rescindWaiters_.emplace_back();
-    return rescindWaiters_.back().future();
-  }
-
-  Nothing _teardown()
-  {
-    if (frameworkInfo_.has_id() && medios_.get() != nullptr) {
-      mv1::scheduler::Call call;
-      call.set_type(mv1::scheduler::Call::TEARDOWN);
-      call.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-      medios_->send(call);
-    }
-    return Nothing();
-  }
-
-  void onConnected()
-  {
-    mv1::scheduler::Call call;
-    call.set_type(mv1::scheduler::Call::SUBSCRIBE);
-    if (frameworkInfo_.has_id()) {
-      call.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-    }
-    call.mutable_subscribe()->mutable_framework_info()->CopyFrom(
-        frameworkInfo_);
-    medios_->send(call);
-  }
-
-  void onDisconnected() {}
-
-  void onEvents(queue<mv1::scheduler::Event> events)
-  {
-    while (!events.empty()) {
-      const mv1::scheduler::Event event = events.front();
-      events.pop();
-
-      switch (event.type()) {
-        case mv1::scheduler::Event::SUBSCRIBED: {
-          frameworkInfo_.mutable_id()->CopyFrom(
-              event.subscribed().framework_id());
-          if (subscribedPromise_.future().isPending()) {
-            subscribedPromise_.set(frameworkInfo_.id());
-          }
-          break;
-        }
-
-        case mv1::scheduler::Event::OFFERS: {
-          ++offerEvents_;
-          if (!offerWaiters_.empty()) {
-            offerWaiters_.front().set(Nothing());
-            offerWaiters_.pop_front();
-          } else {
-            ++unclaimedOfferEvents_;
-          }
-          handleSingleOfferEvent(event.offers());
-          break;
-        }
-
-        case mv1::scheduler::Event::RESCIND: {
-          ++rescindedCount_;
-          const mv1::OfferID& oid = event.rescind().offer_id();
-          if (!rescindWaiters_.empty()) {
-            rescindWaiters_.front().set(oid);
-            rescindWaiters_.pop_front();
-          } else {
-            rescindedOffers_.push_back(oid);
-          }
-          break;
-        }
-
-        case mv1::scheduler::Event::UPDATE: {
-          handleStatusUpdate(event.update().status());
-          break;
-        }
-
-        default:
-          break;
-      }
-    }
-  }
-
-  void handleSingleOfferEvent(const mv1::scheduler::Event::Offers& offersEvent)
-  {
-    if (spec_.ignoreOffers) {
-      return;
-    }
-
-    // Zero cross-event buffer (`P2`): inspect ONLY `offersEvent.offers()`.
-    const size_t progressCount = spec_.retryDropped
-      ? (inFlightCount_ + finishedCount_.load())
-      : launchedCount_;
-    if (progressCount >= spec_.targetTasks) {
-      declineAll(offersEvent);
-      return;
-    }
-
-    const mv1::Offer* chosenNodeOffer = nullptr;
-    for (const mv1::Offer& offer : offersEvent.offers()) {
-      if (offer.has_node_id()) {
-        chosenNodeOffer = &offer;
+  mv1::Resources out;
+  for (const auto& req : nodeScalars) {
+    for (const mv1::Resource& r : nodeOffer.resources()) {
+      if (r.name() == req.first && r.type() == mv1::Value::SCALAR) {
+        mv1::Resource s = r;
+        s.mutable_scalar()->set_value(req.second);
+        out += s;
         break;
       }
     }
-
-    if (chosenNodeOffer == nullptr) {
-      ++partialEvents_;
-      declineAll(offersEvent);
-      return;
-    }
-
-    // Aggregate offer resources from the chosen compute node + external offers
-    // in this single event, preserving each Resource's `provider_id`.
-    mv1::Resources combined;
-    vector<mv1::OfferID> acceptOfferIds;
-    acceptOfferIds.push_back(chosenNodeOffer->id());
-    combined += chosenNodeOffer->resources();
-
-    vector<mv1::OfferID> unusedNodeOffers;
-    for (const mv1::Offer& offer : offersEvent.offers()) {
-      if (!offer.has_node_id()) {
-        combined += offer.resources();
-        acceptOfferIds.push_back(offer.id());
-      } else if (offer.id() != chosenNodeOffer->id()) {
-        unusedNodeOffers.push_back(offer.id());
-      }
-    }
-
-    // Carve exact required task resources while preserving `provider_id` and
-    // `allocation_info`.
-    mv1::Resources carvedTaskResources;
-    bool satisfied = true;
-    for (const auto& req : spec_.scalarRequirements) {
-      bool foundKey = false;
-      for (const mv1::Resource& r : combined) {
-        if (r.name() == req.first &&
-            r.type() == mv1::Value::SCALAR &&
-            r.scalar().value() + 1e-9 >= req.second) {
-          mv1::Resource slice = r;
-          slice.mutable_scalar()->set_value(req.second);
-          carvedTaskResources += slice;
-          foundKey = true;
+  }
+  for (const auto& extReq : extProviderSlices) {
+    const string& resName = std::get<0>(extReq);
+    const string& pid = std::get<1>(extReq);
+    const double val = std::get<2>(extReq);
+    for (const mv1::Offer* extOffer : extOffers) {
+      for (const mv1::Resource& r : extOffer->resources()) {
+        if (r.name() == resName &&
+            r.has_provider_id() &&
+            r.provider_id().value() == pid) {
+          mv1::Resource s = r;
+          s.mutable_scalar()->set_value(val);
+          out += s;
           break;
         }
       }
-      if (!foundKey) {
-        satisfied = false;
-        break;
-      }
-    }
-
-    if (!satisfied) {
-      ++partialEvents_;
-      declineAll(offersEvent);
-      return;
-    }
-
-    const string taskId =
-      name_ + "-task-" + stringify(++launchedCount_);
-    ++inFlightCount_;
-
-    mv1::TaskInfo task;
-    task.set_name(taskId);
-    task.mutable_task_id()->set_value(taskId);
-    task.mutable_node_id()->CopyFrom(chosenNodeOffer->node_id());
-    task.set_principal("run:" + name_);
-    task.mutable_resources()->CopyFrom(
-        static_cast<const google::protobuf::RepeatedPtrField<mv1::Resource>&>(
-            carvedTaskResources));
-    mv1::ExecutorInfo* execInfo = task.mutable_executor();
-    execInfo->CopyFrom(evolve(DEFAULT_EXECUTOR_INFO));
-    execInfo->mutable_executor_id()->set_value(
-        spec_.executorId.getOrElse("exec-" + name_));
-    execInfo->mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-
-    mv1::scheduler::Call acceptCall;
-    acceptCall.set_type(mv1::scheduler::Call::ACCEPT);
-    acceptCall.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-    auto* accept = acceptCall.mutable_accept();
-    for (const mv1::OfferID& id : acceptOfferIds) {
-      accept->add_offer_ids()->CopyFrom(id);
-    }
-    mv1::Offer::Operation* launchOp = accept->add_operations();
-    launchOp->set_type(mv1::Offer::Operation::LAUNCH);
-    launchOp->mutable_launch()->add_task_infos()->CopyFrom(task);
-    accept->mutable_filters()->set_refuse_seconds(0);
-    medios_->send(acceptCall);
-
-    if (!unusedNodeOffers.empty()) {
-      mv1::scheduler::Call declineCall;
-      declineCall.set_type(mv1::scheduler::Call::DECLINE);
-      declineCall.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-      for (const mv1::OfferID& id : unusedNodeOffers) {
-        declineCall.mutable_decline()->add_offer_ids()->CopyFrom(id);
-      }
-      declineCall.mutable_decline()->mutable_filters()->set_refuse_seconds(0);
-      medios_->send(declineCall);
     }
   }
+  return out;
+}
 
-  void declineAll(const mv1::scheduler::Event::Offers& offersEvent)
-  {
-    mv1::scheduler::Call declineCall;
-    declineCall.set_type(mv1::scheduler::Call::DECLINE);
-    declineCall.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-    for (const mv1::Offer& offer : offersEvent.offers()) {
-      declineCall.mutable_decline()->add_offer_ids()->CopyFrom(offer.id());
-    }
-    declineCall.mutable_decline()->mutable_filters()->set_refuse_seconds(0);
-    medios_->send(declineCall);
-  }
-
-  void handleStatusUpdate(const mv1::TaskStatus& status)
-  {
-    if (status.has_uuid()) {
-      mv1::scheduler::Call ackCall;
-      ackCall.set_type(mv1::scheduler::Call::ACKNOWLEDGE);
-      ackCall.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
-      auto* ack = ackCall.mutable_acknowledge();
-      ack->mutable_node_id()->CopyFrom(status.node_id());
-      ack->mutable_task_id()->CopyFrom(status.task_id());
-      ack->set_uuid(status.uuid());
-      medios_->send(ackCall);
-    }
-
-    if (protobuf::isTerminalState(devolve(status).state())) {
-      if (inFlightCount_ > 0) {
-        --inFlightCount_;
-      }
-      if (status.state() == mv1::TASK_DROPPED) {
-        ++droppedCount_;
-      } else if (status.state() != mv1::TASK_FINISHED) {
-        ++errorCount_;
-        LOG(WARNING) << "Scheduler '" << name_ << "' received non-finished "
-                     << "terminal status "
-                     << mv1::TaskState_Name(status.state()) << " for task "
-                     << status.task_id() << ": " << status.message();
-      } else {
-        const size_t done = ++finishedCount_;
-        if (done >= spec_.targetTasks &&
-            completedPromise_.future().isPending()) {
-          completedPromise_.set(Nothing());
-        }
-      }
-
-      if (!terminalWaiters_.empty()) {
-        terminalWaiters_.front().set(status);
-        terminalWaiters_.pop_front();
-      } else {
-        terminalStatuses_.push_back(status);
-      }
+Option<string> extractOfferTextAttr(const mv1::Offer& offer, const string& name)
+{
+  for (const mv1::Attribute& attr : offer.attributes()) {
+    if (attr.name() == name && attr.type() == mv1::Value::TEXT) {
+      return attr.text().value();
     }
   }
-
-  const string name_;
-  const string controllerAddress_;
-  const DemandSpec spec_;
-  mv1::FrameworkInfo frameworkInfo_;
-  Owned<mv1::scheduler::Medios> medios_;
-
-  size_t launchedCount_ = 0;
-  size_t inFlightCount_ = 0;
-  std::atomic<size_t> finishedCount_{0};
-  std::atomic<size_t> droppedCount_{0};
-  std::atomic<size_t> errorCount_{0};
-  std::atomic<size_t> offerEvents_{0};
-  std::atomic<size_t> partialEvents_{0};
-  std::atomic<size_t> rescindedCount_{0};
-
-  Promise<mv1::FrameworkID> subscribedPromise_;
-  Promise<Nothing> completedPromise_;
-  size_t unclaimedOfferEvents_ = 0;
-  deque<Promise<Nothing>> offerWaiters_;
-  deque<mv1::OfferID> rescindedOffers_;
-  deque<Promise<mv1::OfferID>> rescindWaiters_;
-  deque<mv1::TaskStatus> terminalStatuses_;
-  deque<Promise<mv1::TaskStatus>> terminalWaiters_;
-};
+  return None();
+}
 
 } // namespace
 
@@ -1232,12 +177,8 @@ class ExternalResourceProviderSimTest : public MediosTest {};
 // Scenario 1 (`P1`, `P2`, `P3`, `P5`, `P9`):
 // Two competing zero-buffer frameworks contend for `4 llm_slots` (`REUSABLE`)
 // and `1,000 llm_credits` (`CONSUMABLE`). Each framework runs 4 tasks needing
-// `cpus:1;mem:256;llm_slots:1;llm_credits:100`. Each task spends 70 credits,
-// releases 30 unused credits, and finishes. Verifies:
-// - Zero partial offers delivered (`P2`).
-// - Bounded completion of all 8 tasks without livelock (`P1`, `P3`).
-// - Independent accounting: all 4 reusable slots return, and exactly 440
-//   consumable credits remain (`1000 - 8 * 70 = 440`) (`P5`, `P9`).
+// `cpus:1;mem:256;llm_slots:1;llm_credits:100`, settles 70 spent credits, and
+// finishes.
 TEST_F(
     ExternalResourceProviderSimTest,
     TwoZeroBufferFrameworksProgressAndSettleIndependently)
@@ -1254,8 +195,6 @@ TEST_F(
 
   StandaloneControllerDetector detector(controller.get()->pid);
 
-  // Use per-framework MockExecutors on each node so TestContainerizer routes
-  // concurrent framework launches without ExecutorID collisions.
   const ExecutorID execIdA = createExecutorId("exec-fw-alpha");
   const ExecutorID execIdB = createExecutorId("exec-fw-beta");
 
@@ -1280,6 +219,8 @@ TEST_F(
   Try<Owned<cluster::Node>> node2 =
     StartNode(&detector, &containerizer2, nodeFlags2);
   ASSERT_SOME(node2);
+  Clock::advance(Seconds(2));
+  Clock::settle();
 
   mutex execMutex;
   struct DispatchedTask
@@ -1307,8 +248,6 @@ TEST_F(
     EXPECT_CALL(*ex, shutdown(_)).Times(AtMost(2));
   }
 
-  // Register LLM concurrency pool (4 REUSABLE slots) and LLM credit pool
-  // (1,000 CONSUMABLE credits).
   SimExternalPool slotPool(
       "llm-concurrency-pool",
       "llm_slots",
@@ -1351,10 +290,6 @@ TEST_F(
   AWAIT_READY(schedB.subscribed());
   Clock::settle();
 
-  // Drive bounded allocation cycles; give loopback HTTP v1 streams a brief
-  // window to complete OFFERS -> ACCEPT -> RESERVE_CONSUMABLE -> launchTask
-  // on each tick, then settle 70 spent credits (releasing 30 unused) and
-  // finish the tasks.
   size_t cycles = 0;
   constexpr size_t kMaxCycles = 80;
   while ((schedA.finishedCount() < 4 || schedB.finishedCount() < 4) &&
@@ -1383,9 +318,12 @@ TEST_F(
       }
 
       ASSERT_SOME(claimId);
-      EXPECT_TRUE(strings::endsWith(
-          claimId.get(), ":" + dt.task.task_id().value()))
-        << "Expected <framework_id>:<task_id>, got '" << claimId.get() << "'";
+      const string& taskVal = dt.task.task_id().value();
+      EXPECT_TRUE(strings::contains(
+          claimId.get(),
+          ":" + stringify(taskVal.size()) + ":" + taskVal + ":"))
+        << "Expected length-prefixed per-launch claim_id, got '"
+        << claimId.get() << "'";
       EXPECT_SOME_EQ(string("epoch-1"), claimEpoch);
 
       AWAIT_READY(creditPool.settleClaim(claimId.get(), 70.0));
@@ -1401,25 +339,17 @@ TEST_F(
     }
   }
 
-  EXPECT_EQ(4u, schedA.finishedCount())
-    << "schedA=" << schedA.debugSummary()
-    << " schedB=" << schedB.debugSummary();
-  EXPECT_EQ(4u, schedB.finishedCount())
-    << "schedA=" << schedA.debugSummary()
-    << " schedB=" << schedB.debugSummary();
+  EXPECT_EQ(4u, schedA.finishedCount()) << schedA.debugSummary();
+  EXPECT_EQ(4u, schedB.finishedCount()) << schedB.debugSummary();
   AWAIT_READY(schedA.completedAllTasks());
   AWAIT_READY(schedB.completedAllTasks());
 
-  // P1 & P2: Zero partial offers and zero task errors received by either
-  // stateless scheduler, and all 8 tasks completed within the cycle bound.
   EXPECT_EQ(0u, schedA.errorCount());
   EXPECT_EQ(0u, schedB.errorCount());
   EXPECT_EQ(0u, schedA.partialOfferEventsReceived());
   EXPECT_EQ(0u, schedB.partialOfferEventsReceived());
   EXPECT_LT(cycles, kMaxCycles);
 
-  // P5 & P9: All 4 reusable slots are available again, and exactly 440
-  // consumable credits remain (`1000 - 8 * 70 = 440`).
   Future<double> finalSlots = slotPool.availableCapacity();
   Future<double> finalCredits = creditPool.availableCapacity();
   AWAIT_READY(finalSlots);
@@ -1430,15 +360,7 @@ TEST_F(
 
 
 // Scenario 2 (`P7`, `P8`):
-// Heterogeneous cluster: Node 1 has CPU-only (`cpus:4;mem:4096`), Node 2 has
-// GPU (`cpus:4;mem:4096;gpus:1`). Initially `llm_slots` is 0.
-// - Pure-CPU legacy framework C (no `EXTERNAL_RESOURCES` capability) runs
-//   immediately on Node 1 without ever seeing external offers (`P7`).
-// - GPU+LLM framework G (`gpus:1;llm_slots:1`) and CPU+LLM framework L
-//   (`llm_slots:1`) receive zero spurious compute-only offers while `llm_slots`
-//   is 0 (`P8`).
-// - When `llm_slots` refills to 2, GPU+LLM framework G immediately receives
-//   Node 2 paired with `llm_slots` without burning filters on Node 1 (`P8`).
+// Heterogeneous cluster + legacy framework isolation.
 TEST_F(
     ExternalResourceProviderSimTest,
     HeterogeneousHardwareAndLegacyFrameworkIsolation)
@@ -1508,7 +430,6 @@ TEST_F(
     EXPECT_CALL(*ex, shutdown(_)).Times(AtMost(2));
   }
 
-  // Start `llm_slots` pool with 0 initial slots.
   SimExternalPool slotPool(
       "llm-concurrency-pool",
       "llm_slots",
@@ -1540,9 +461,12 @@ TEST_F(
   pureCpuSpec.enableExternalCapability = false;
   pureCpuSpec.targetTasks = 1;
 
-  ZeroBufferExternalScheduler schedGpuLlm("fw-gpu-llm", controllerAddr, gpuLlmSpec);
-  ZeroBufferExternalScheduler schedCpuLlm("fw-cpu-llm", controllerAddr, cpuLlmSpec);
-  ZeroBufferExternalScheduler schedPureCpu("fw-pure-cpu", controllerAddr, pureCpuSpec);
+  ZeroBufferExternalScheduler schedGpuLlm(
+      "fw-gpu-llm", controllerAddr, gpuLlmSpec);
+  ZeroBufferExternalScheduler schedCpuLlm(
+      "fw-cpu-llm", controllerAddr, cpuLlmSpec);
+  ZeroBufferExternalScheduler schedPureCpu(
+      "fw-pure-cpu", controllerAddr, pureCpuSpec);
 
   ScopedProcess<ZeroBufferExternalScheduler> schedGpuLlmGuard(&schedGpuLlm);
   ScopedProcess<ZeroBufferExternalScheduler> schedCpuLlmGuard(&schedCpuLlm);
@@ -1553,8 +477,6 @@ TEST_F(
   AWAIT_READY(schedPureCpu.subscribed());
   Clock::settle();
 
-  // Advance several ticks while `llm_slots == 0`: pure-CPU framework completes
-  // immediately, while gated external frameworks receive zero offer events!
   for (int i = 0; i < 4; ++i) {
     Clock::advance(controllerFlags.allocation_interval);
     Clock::settle();
@@ -1564,9 +486,7 @@ TEST_F(
   EXPECT_EQ(0u, schedGpuLlm.offerEventsReceived());
   EXPECT_EQ(0u, schedCpuLlm.offerEventsReceived());
 
-  // Refill `llm_slots` to 2: both gated frameworks wake up and complete with
-  // zero partial offer events!
-  slotPool.updateCapacity(2.0);
+  AWAIT_READY(slotPool.updateCapacity(2.0));
   Clock::settle();
 
   for (int i = 0; i < 6; ++i) {
@@ -1581,11 +501,9 @@ TEST_F(
 }
 
 
-// Scenario 3 (`P1`, `A3`):
-// Hung `0%`-share framework ignores its coordinated `[node, slots, credits]`
-// grant. When `--offer_timeout` elapses, the controller rescinds the entire
-// coordinated grant together with a node cooldown filter so the responsive
-// peer framework immediately acquires `[node, slots, credits]` and finishes!
+// Scenario 3 (`P1`, co-offer lease timeout):
+// Hung `0%`-share framework's coordinated grant expires together with node
+// cooldown so a responsive peer framework progresses cleanly.
 TEST_F(
     ExternalResourceProviderSimTest,
     HungPeerCoOfferLeaseExpiryAppliesCooldownAndUnblocksPeer)
@@ -1611,6 +529,8 @@ TEST_F(
   Try<Owned<cluster::Node>> node =
     StartNode(&detector, &containerizer, nodeFlags);
   ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
 
   EXPECT_CALL(exec, registered(_, _, _, _)).Times(testing::AnyNumber());
   EXPECT_CALL(exec, launchTask(_, _))
@@ -1660,12 +580,10 @@ TEST_F(
   AWAIT_READY(hungSched.subscribed());
   Clock::settle();
 
-  // Let hung framework grab the sole node + external pools first.
   Clock::advance(controllerFlags.allocation_interval);
   Clock::settle();
   EXPECT_EQ(1u, hungSched.offerEventsReceived());
 
-  // Subscribe responsive peer framework while hung framework hoards the grant.
   ZeroBufferExternalScheduler::DemandSpec liveSpec = hungSpec;
   liveSpec.ignoreOffers = false;
   liveSpec.targetTasks = 1;
@@ -1675,9 +593,6 @@ TEST_F(
   AWAIT_READY(liveSched.subscribed());
   Clock::settle();
 
-  // Advance past `offer_timeout` (1s): all 3 offers in hungSched's coordinated
-  // grant are rescinded with a 1s cooldown on the node, so liveSched gets the
-  // next coordinated offer and completes!
   Clock::advance(Seconds(1));
   Clock::settle();
   EXPECT_EQ(3u, hungSched.rescindedCount());
@@ -1691,16 +606,7 @@ TEST_F(
 
 
 // Scenario 4 (`P4`, `P9`):
-// Multi-pool consumable partial failure + pre-dispatch compensation:
-// Task requests `cpus:1;llm_slots:1;a_credits:100;z_queries:10`.
-// Pool `a_credits` (`CONSUMABLE`) commits `100`, then pool `z_queries`
-// (`CONSUMABLE`) rejects `RESERVE_CONSUMABLE` with `OPERATION_FAILED`.
-// Verifies:
-// - Task NEVER reaches the node / executor (`launchTask` called 0 times).
-// - Framework receives `TASK_DROPPED`.
-// - Controller sends `RELEASE_CONSUMABLE` to `a_credits` restoring all `1,000`
-//   credits, releases `1 llm_slot` restoring all `4` slots, and recovers node
-//   compute so a subsequent valid task succeeds!
+// Multi-pool consumable partial failure + pre-dispatch compensation.
 TEST_F(
     ExternalResourceProviderSimTest,
     PartialConsumableAcquisitionCompensatesAndNeverDispatchesTask)
@@ -1725,8 +631,9 @@ TEST_F(
   Try<Owned<cluster::Node>> node =
     StartNode(&detector, &containerizer, nodeFlags);
   ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
 
-  // `launchTask` MUST NOT be invoked for the compensated task!
   EXPECT_CALL(exec, launchTask(_, _)).Times(0);
 
   SimExternalPool slotPool(
@@ -1787,11 +694,8 @@ TEST_F(
 
   AWAIT_READY(droppedStatus);
   EXPECT_EQ(mv1::TASK_DROPPED, droppedStatus->state());
-  os::sleep(Milliseconds(25));
-  Clock::settle();
+  drainIo();
 
-  // Verify `a_credits` received `RELEASE_CONSUMABLE` compensation and both
-  // `llm_slots` (4.0) and `a_credits` (1000.0) are 100% conserved (`P4`, `P9`).
   Future<size_t> releases = creditPool.releaseCount();
   Future<double> slotsAvail = slotPool.availableCapacity();
   Future<double> creditsAvail = creditPool.availableCapacity();
@@ -1806,15 +710,7 @@ TEST_F(
 
 
 // Scenario 5 (`P6`, `P10`):
-// Controller failover fencing + conservative post-failover retention:
-// - Controller 1 starts, pools subscribe and receive `controller_id_1`.
-// - Simulated unacknowledged finished reservation from Controller 1 is present
-//   on `creditPool` when Controller 1 crashes and Controller 2 starts.
-// - Controller 2 stamps a distinct `controller_id_2` on `SUBSCRIBED` (`P10`),
-//   fencing stale `controller_id_1` calls.
-// - Controller 2 acknowledges and conservatively retains the prior-leader
-//   reservation (`900` credits remain, `releaseCount == 0`) rather than
-//   unsafely releasing credits a task may have already spent (`P6`).
+// Controller failover fencing + conservative post-failover retention.
 TEST_F(
     ExternalResourceProviderSimTest,
     ControllerFailoverFencesStaleLeaderAndRetainsPriorLeaderClaims)
@@ -1844,8 +740,6 @@ TEST_F(
   AWAIT_READY(cid1);
   ASSERT_FALSE(cid1->empty());
 
-  // Seed an unacknowledged finished reservation from Controller 1's tenure,
-  // then fail over to Controller 2.
   AWAIT_READY(creditPool.seedUnackedFinishedClaim(
       id::UUID::random(), "prior-leader-task-1", 100.0));
   Clock::settle();
@@ -1857,21 +751,16 @@ TEST_F(
 
   creditPool.connectTo(controller2.get()->pid);
   AWAIT_READY(creditPool.subscribed());
-  os::sleep(Milliseconds(25));
-  Clock::settle();
+  drainIo();
 
   Future<string> cid2 = creditPool.controllerId();
   AWAIT_READY(cid2);
   ASSERT_FALSE(cid2->empty());
 
-  // P10: Distinct controller_id per leader election; stale Controller 1 ID is
-  // fenced by the provider.
   EXPECT_NE(cid1.get(), cid2.get());
   EXPECT_FALSE(creditPool.acceptsControllerId(cid1.get()));
   EXPECT_TRUE(creditPool.acceptsControllerId(cid2.get()));
 
-  // P6: Controller 2 conservatively retains the prior-leader reservation (0
-  // auto-releases; 900 credits remain available for new tasks).
   Future<size_t> releases = creditPool.releaseCount();
   Future<double> remainingCredits = creditPool.availableCapacity();
   AWAIT_READY(releases);
@@ -1882,9 +771,7 @@ TEST_F(
 
 
 // Scenario 6 (`P5`, `P10`):
-// Epoch rollover on `llm_credits` (`epoch-1 -> epoch-2`) rescinds ONLY
-// `llm_credits` offers without disturbing `llm_slots` (`REUSABLE`), and
-// subsequent tasks launch cleanly under `epoch-2`.
+// Epoch rollover rescinds only the rolled-over pool's offers.
 TEST_F(
     ExternalResourceProviderSimTest,
     EpochRolloverIsolatesUnrelatedPoolsAndAdvancesCleanly)
@@ -1909,6 +796,8 @@ TEST_F(
   Try<Owned<cluster::Node>> node =
     StartNode(&detector, &containerizer, nodeFlags);
   ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
 
   Option<string> launchedEpochLabel;
   EXPECT_CALL(exec, registered(_, _, _, _)).Times(testing::AnyNumber());
@@ -1954,8 +843,6 @@ TEST_F(
 
   const string controllerAddr = stringify(controller.get()->pid.address);
 
-  // First connect a passive framework so offers from both pools are outstanding
-  // when `creditPool` rolls over to `epoch-2`.
   ZeroBufferExternalScheduler::DemandSpec holdSpec;
   holdSpec.scalarRequirements = {
       {"cpus", 1.0}, {"llm_slots", 1.0}, {"llm_credits", 100.0}};
@@ -1973,23 +860,17 @@ TEST_F(
   AWAIT_READY(holderOffer);
   EXPECT_EQ(1u, holder.offerEventsReceived());
 
-  // Roll over `creditPool` to `epoch-2` with 500 fresh credits: ONLY the
-  // `creditPool` offer is rescinded (`rescindedCount == 1`), leaving `slotPool`
-  // offer untouched (`P5`)!
   Future<mv1::OfferID> rescinded = holder.nextRescind();
   AWAIT_READY(creditPool.rolloverEpoch("epoch-2", 500.0));
   AWAIT_READY(rescinded);
-  os::sleep(Milliseconds(20));
-  Clock::settle();
+  drainIo();
   EXPECT_EQ(1u, holder.rescindedCount());
 
   AWAIT_READY(holder.teardown());
-  os::sleep(Milliseconds(20));
-  Clock::settle();
+  drainIo();
   holderGuard.stop();
   Clock::settle();
 
-  // Now launch a live framework under `epoch-2` and verify it stamps `epoch-2`.
   ZeroBufferExternalScheduler::DemandSpec liveSpec = holdSpec;
   liveSpec.ignoreOffers = false;
   liveSpec.targetTasks = 1;
@@ -2009,9 +890,7 @@ TEST_F(
 
 // Scenario 7 (`P3`, `P9` — Cross-framework identical task name isolation):
 // Two distinct frameworks both submit a task with the identical TaskID
-// (`dup-job-task-1`), each requesting 20 `api_credits` from a 100-credit
-// CONSUMABLE pool. Because `claim_id` is scoped as `<framework_id>:<task_id>`,
-// both claims debit independently (`100 -> 60`, never colliding at `80`).
+// (`dup-job-task-1`), each requesting 20 `api_credits` from a 100-credit pool.
 TEST_F(
     ExternalResourceProviderSimTest,
     SameTaskNameAcrossDistinctFrameworksDebitsIndependently)
@@ -2039,6 +918,8 @@ TEST_F(
   Try<Owned<cluster::Node>> node =
     StartNode(&detector, &containerizer, nodeFlags);
   ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
 
   auto finishTask = [](ExecutorDriver* driver, const TaskInfo& task) {
     TaskStatus running;
@@ -2081,8 +962,6 @@ TEST_F(
   ZeroBufferExternalScheduler::DemandSpec spec2 = spec1;
   spec2.executorId = "exec-dup-run-2";
 
-  // Both schedulers are named "dup-job", so both emit TaskID "dup-job-task-1"
-  // under two distinct FrameworkIDs.
   ZeroBufferExternalScheduler run1("dup-job", controllerAddr, spec1);
   ScopedProcess<ZeroBufferExternalScheduler> run1Guard(&run1);
   AWAIT_READY(run1.subscribed());
@@ -2106,6 +985,1235 @@ TEST_F(
   Future<double> balance = creditPool.availableCapacity();
   AWAIT_READY(balance);
   EXPECT_DOUBLE_EQ(60.0, balance.get());
+}
+
+
+// ============================================================================
+// Generation G02 Behavioral Scenarios (`S01` - `S06`, `rev 2`)
+// ============================================================================
+
+// G02 S01 (`D1` — Complete-alternative pruning + dynamic re-projection):
+// Framework registers with disjunctive `min_allocatable_resources`:
+//   alt 1: `{cpus: 1, llm_credits: 100}`
+//   alt 2: `{cpus: 1, gpus: 1}`
+// Node A is CPU-only (`cpus:4, gpus:0`); Node B has GPU (`cpus:4, gpus:1`).
+// - Phase 1 (`llm_credits = 150`): alt 1 survives, task consumes 120 credits on
+//   CPU-only Node A -> `llm_credits = 30 < 100`.
+// - Phase 2 (`llm_credits = 30`): alt 1 is pruned -> projected filter narrows
+//   to `[{cpus: 1, gpus: 1}]`. Zero offers arrive from CPU-only Node A; GPU
+//   Node B is offered immediately and holds an active GPU task (`gpus: 1` busy).
+// - Phase 3 (`llm_credits` refilled `30 -> 150` while Node B's GPU stays busy):
+//   projected filter widens back to `[{cpus: 1}, {cpus: 1, gpus: 1}]` and wakes
+//   `generateOffers()`, immediately offering CPU-only Node A + `llm_credits`!
+TEST_F(
+    ExternalResourceProviderSimTest,
+    G02_S01_DynamicOfferFilterPruningAndRefillReprojection)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID execId = createExecutorId("exec-g02-s01");
+  MockExecutor execA(execId);
+  TestContainerizer containerizerA({{execId, &execA}});
+  EXPECT_CALL(containerizerA, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags flagsA = CreateNodeFlags();
+  flagsA.resources = "cpus:4;mem:4096;disk:4096";
+  flagsA.attributes = "tier:cpu";
+  Try<Owned<cluster::Node>> nodeA =
+    StartNode(&detector, &containerizerA, flagsA);
+  ASSERT_SOME(nodeA);
+
+  MockExecutor execB(execId);
+  TestContainerizer containerizerB({{execId, &execB}});
+  EXPECT_CALL(containerizerB, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags flagsB = CreateNodeFlags();
+  flagsB.resources = "cpus:4;mem:4096;disk:4096;gpus:1";
+  flagsB.attributes = "tier:gpu";
+  Try<Owned<cluster::Node>> nodeB =
+    StartNode(&detector, &containerizerB, flagsB);
+  ASSERT_SOME(nodeB);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  auto keepRunning = [](ExecutorDriver* driver, const TaskInfo& task) {
+    TaskStatus running;
+    running.mutable_task_id()->CopyFrom(task.task_id());
+    running.set_state(TASK_RUNNING);
+    driver->sendStatusUpdate(running);
+  };
+  for (MockExecutor* ex : {&execA, &execB}) {
+    EXPECT_CALL(*ex, registered(_, _, _, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*ex, launchTask(_, _))
+      .WillRepeatedly(testing::Invoke(keepRunning));
+    EXPECT_CALL(*ex, shutdown(_)).Times(AtMost(2));
+  }
+
+  SimExternalPool creditPool(
+      "llm-credit-pool",
+      "llm_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      150.0,
+      string("epoch-1"));
+  ScopedProcess<SimExternalPool> creditGuard(&creditPool);
+  creditPool.connectTo(controller.get()->pid);
+  Future<mv1::ResourceProviderID> creditPidFut = creditPool.subscribed();
+  AWAIT_READY(creditPidFut);
+  const string creditPid = creditPidFut->value();
+  Clock::settle();
+
+  ProgrammableExternalScheduler::Config cfg;
+  cfg.name = "fw-g02-s01";
+  cfg.role = "team";
+  cfg.executorId = "exec-g02-s01";
+  cfg.enableExternal = true;
+  cfg.enableGpu = true;
+  cfg.externalResourceNames = {"llm_credits"};
+  cfg.minAllocatableDisjuncts = {
+      {{"cpus", 1.0}, {"llm_credits", 100.0}},
+      {{"cpus", 1.0}, {"gpus", 1.0}}};
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+  ProgrammableExternalScheduler sched(controllerAddr, cfg);
+  ScopedProcess<ProgrammableExternalScheduler> schedGuard(&sched);
+  AWAIT_READY(sched.subscribed());
+  Clock::settle();
+
+  // Phase 1: Consume 120 `llm_credits` so remaining credits drop to 30 (< 100).
+  Future<mv1::scheduler::Event::Offers> offers1 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers1);
+
+  const mv1::Offer* nodeA1 = nullptr;
+  const mv1::Offer* ext1 = nullptr;
+  vector<mv1::OfferID> unused1;
+  for (const mv1::Offer& o : offers1->offers()) {
+    if (!o.has_node_id()) {
+      ext1 = &o;
+    } else if (extractOfferTextAttr(o, "tier") == Option<string>("cpu")) {
+      nodeA1 = &o;
+    } else {
+      unused1.push_back(o.id());
+    }
+  }
+  ASSERT_NE(nullptr, nodeA1);
+  ASSERT_NE(nullptr, ext1);
+
+  Future<mv1::TaskStatus> run1 = sched.nextStatus();
+  AWAIT_READY(sched.sendAcceptTask(
+      {nodeA1->id(), ext1->id()},
+      nodeA1->node_id(),
+      "s01-cpu-ext-1",
+      carveTaskBundle(
+          *nodeA1, {ext1}, {{"cpus", 1.0}}, {{"llm_credits", creditPid, 120.0}}),
+      0.0));
+  AWAIT_READY(sched.sendDecline(unused1, 0.0));
+  AWAIT_READY(run1);
+  EXPECT_EQ(mv1::TASK_RUNNING, run1->state());
+  drainIo();
+
+  Future<double> remAfter1 = creditPool.availableCapacity();
+  AWAIT_READY(remAfter1);
+  EXPECT_DOUBLE_EQ(30.0, remAfter1.get());
+
+  // Phase 2 (`llm_credits = 30 < 100`): CPU-only Node A must NOT be offered;
+  // only GPU Node B (`gpus: 1`) matches the pruned filter `[{cpus:1, gpus:1}]`.
+  Future<mv1::scheduler::Event::Offers> offers2 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers2);
+
+  size_t phase2CpuOnlyOffers = 0;
+  const mv1::Offer* nodeB2 = nullptr;
+  vector<mv1::OfferID> unused2;
+  for (const mv1::Offer& o : offers2->offers()) {
+    if (o.has_node_id()) {
+      if (extractOfferTextAttr(o, "tier") == Option<string>("cpu")) {
+        ++phase2CpuOnlyOffers;
+      } else if (extractOfferTextAttr(o, "tier") == Option<string>("gpu")) {
+        nodeB2 = &o;
+      }
+    } else {
+      unused2.push_back(o.id());
+    }
+  }
+  EXPECT_EQ(0u, phase2CpuOnlyOffers);
+  ASSERT_NE(nullptr, nodeB2);
+
+  // Occupy Node B's sole GPU (`gpus: 1`) and verify zero offers arrive while
+  // `llm_credits == 30` and Node B's GPU is held.
+  Future<mv1::TaskStatus> run2 = sched.nextStatus();
+  AWAIT_READY(sched.sendAcceptTask(
+      {nodeB2->id()},
+      nodeB2->node_id(),
+      "s01-gpu-fallback-2",
+      carveTaskBundle(*nodeB2, {}, {{"cpus", 1.0}, {"gpus", 1.0}}, {}),
+      0.0));
+  AWAIT_READY(sched.sendDecline(unused2, 0.0));
+  AWAIT_READY(run2);
+  EXPECT_EQ(mv1::TASK_RUNNING, run2->state());
+  drainIo();
+
+  const size_t offersBeforeIdleTicks = sched.offerEventsCount();
+  for (int i = 0; i < 3; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    Clock::settle();
+  }
+  EXPECT_EQ(offersBeforeIdleTicks, sched.offerEventsCount());
+
+  // Phase 3: Refill `llm_credits` gross capacity from 150 -> 270 (so available
+  // rises `30 -> 150 >= 100`) WITHOUT advancing the clock! Dynamic re-projection
+  // widens `min_allocatable_resources` and wakes `generateOffers()` immediately!
+  Future<mv1::scheduler::Event::Offers> offers3 = sched.nextOffersEvent();
+  AWAIT_READY(creditPool.updateCapacity(270.0));
+  AWAIT_READY(offers3);
+
+  const mv1::Offer* nodeA3 = nullptr;
+  const mv1::Offer* ext3 = nullptr;
+  for (const mv1::Offer& o : offers3->offers()) {
+    if (!o.has_node_id()) {
+      ext3 = &o;
+    } else if (extractOfferTextAttr(o, "tier") == Option<string>("cpu")) {
+      nodeA3 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, nodeA3);
+  ASSERT_NE(nullptr, ext3);
+
+  Future<mv1::TaskStatus> run3 = sched.nextStatus();
+  AWAIT_READY(sched.sendAcceptTask(
+      {nodeA3->id(), ext3->id()},
+      nodeA3->node_id(),
+      "s01-cpu-refilled-3",
+      carveTaskBundle(
+          *nodeA3, {ext3}, {{"cpus", 1.0}}, {{"llm_credits", creditPid, 100.0}}),
+      0.0));
+  AWAIT_READY(run3);
+  EXPECT_EQ(mv1::TASK_RUNNING, run3->state());
+
+  JSON::Object ev;
+  ev.values["scenario_id"] = "S01";
+  ev.values["phase2_cpu_only_offers"] = phase2CpuOnlyOffers;
+  ev.values["phase3_refill_woke_cpu_node_without_clock_tick"] = true;
+  maybeWriteG02Evidence("S01", ev);
+}
+
+
+// G02 S02 (`D2` — Multi-role DRF compute catch-up + remaining-horizon progress):
+// Pure-compute `role_compute` holds 2 active tasks (`2/8 = 25%` compute share)
+// while `role_ext_a` and `role_ext_b` wait on `llm_slots` (`REUSABLE`).
+// - With `llm_slots = 2` (`== K_catchup = 2`): `role_ext_a` catches up to `25%`
+//   compute share (`2` tasks), conserving `<= 2` slots.
+// - Once `llm_slots` increases to `3` (`> K_catchup`), `role_ext_b` immediately
+//   receives a coordinated offer and runs its task (`1` task, `3/3` conserved).
+TEST_F(
+    ExternalResourceProviderSimTest,
+    G02_S02_MultiRoleDrfComputeCatchupAndRemainingHorizonProgress)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID exComp = createExecutorId("exec-role-compute");
+  const ExecutorID exExtA = createExecutorId("exec-role-ext-a");
+  const ExecutorID exExtB = createExecutorId("exec-role-ext-b");
+
+  MockExecutor m1(exComp), m2(exExtA), m3(exExtB);
+  TestContainerizer containerizer1(
+      {{exComp, &m1}, {exExtA, &m2}, {exExtB, &m3}});
+  EXPECT_CALL(containerizer1, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags nf1 = CreateNodeFlags();
+  nf1.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node1 = StartNode(&detector, &containerizer1, nf1);
+  ASSERT_SOME(node1);
+
+  MockExecutor m4(exComp), m5(exExtA), m6(exExtB);
+  TestContainerizer containerizer2(
+      {{exComp, &m4}, {exExtA, &m5}, {exExtB, &m6}});
+  EXPECT_CALL(containerizer2, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags nf2 = CreateNodeFlags();
+  nf2.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node2 = StartNode(&detector, &containerizer2, nf2);
+  ASSERT_SOME(node2);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  auto keepRunning = [](ExecutorDriver* driver, const TaskInfo& task) {
+    TaskStatus running;
+    running.mutable_task_id()->CopyFrom(task.task_id());
+    running.set_state(TASK_RUNNING);
+    driver->sendStatusUpdate(running);
+  };
+  for (MockExecutor* ex : {&m1, &m2, &m3, &m4, &m5, &m6}) {
+    EXPECT_CALL(*ex, registered(_, _, _, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*ex, launchTask(_, _))
+      .WillRepeatedly(testing::Invoke(keepRunning));
+    EXPECT_CALL(*ex, shutdown(_)).Times(AtMost(2));
+  }
+
+  SimExternalPool slotPool(
+      "llm-slots-pool",
+      "llm_slots",
+      mv1::ResourceProviderInfo::ExternalInfo::REUSABLE,
+      0.0,
+      None());
+  ScopedProcess<SimExternalPool> slotGuard(&slotPool);
+  slotPool.connectTo(controller.get()->pid);
+  AWAIT_READY(slotPool.subscribed());
+  Clock::settle();
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+
+  ProgrammableExternalScheduler::Config cfgComp;
+  cfgComp.name = "fw-compute";
+  cfgComp.role = "role_compute";
+  cfgComp.executorId = "exec-role-compute";
+  cfgComp.enableExternal = false;
+  cfgComp.autoHandleOffers = true;
+  cfgComp.maxTasks = 2;
+  cfgComp.taskSliceReqs = {{"cpus", None(), 1.0}};
+  cfgComp.minAllocatableDisjuncts = {{{"cpus", 1.0}}};
+
+  ProgrammableExternalScheduler::Config cfgExtA;
+  cfgExtA.name = "fw-ext-a";
+  cfgExtA.role = "role_ext_a";
+  cfgExtA.executorId = "exec-role-ext-a";
+  cfgExtA.enableExternal = true;
+  cfgExtA.externalResourceNames = {"llm_slots"};
+  cfgExtA.autoHandleOffers = true;
+  cfgExtA.maxTasks = 3;
+  cfgExtA.taskSliceReqs = {{"cpus", None(), 1.0}, {"llm_slots", None(), 1.0}};
+  cfgExtA.minAllocatableDisjuncts = {{{"cpus", 1.0}, {"llm_slots", 1.0}}};
+
+  ProgrammableExternalScheduler::Config cfgExtB = cfgExtA;
+  cfgExtB.name = "fw-ext-b";
+  cfgExtB.role = "role_ext_b";
+  cfgExtB.executorId = "exec-role-ext-b";
+
+  ProgrammableExternalScheduler schedComp(controllerAddr, cfgComp);
+  ProgrammableExternalScheduler schedExtA(controllerAddr, cfgExtA);
+  ProgrammableExternalScheduler schedExtB(controllerAddr, cfgExtB);
+  ScopedProcess<ProgrammableExternalScheduler> gComp(&schedComp);
+  ScopedProcess<ProgrammableExternalScheduler> gExtA(&schedExtA);
+  ScopedProcess<ProgrammableExternalScheduler> gExtB(&schedExtB);
+
+  AWAIT_READY(schedComp.subscribed());
+  AWAIT_READY(schedExtA.subscribed());
+  AWAIT_READY(schedExtB.subscribed());
+  Clock::settle();
+
+  // While `llm_slots == 0`, `role_compute` launches 2 tasks (`2/8` share);
+  // gated `role_ext_a` and `role_ext_b` receive 0 offers.
+  for (int i = 0; i < 4; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    drainIo();
+  }
+  EXPECT_EQ(2u, schedComp.tasksRunningCount());
+  EXPECT_EQ(0u, schedExtA.offerEventsCount());
+  EXPECT_EQ(0u, schedExtB.offerEventsCount());
+
+  // Set `llm_slots = 2`: with deterministic DRF `offerCallback` ordering,
+  // both `0%`-share external roles (`role_ext_a`, `role_ext_b`) receive 1 slot
+  // (`1/8 = 12.5%` share each, `2/2` slots conserved).
+  AWAIT_READY(slotPool.updateCapacity(2.0));
+  for (int i = 0; i < 6; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    drainIo();
+  }
+  const size_t extAAtTwoSlots = schedExtA.tasksRunningCount();
+  const size_t extBAtTwoSlots = schedExtB.tasksRunningCount();
+  const size_t totalAtTwoSlots = extAAtTwoSlots + extBAtTwoSlots;
+  EXPECT_EQ(1u, extAAtTwoSlots);
+  EXPECT_EQ(1u, extBAtTwoSlots);
+  EXPECT_EQ(2u, totalAtTwoSlots);
+
+  // Set `llm_slots = 3`: the lower/tied external role (`12.5% < 25%`
+  // `role_compute`) progresses immediately (`2 + 1 = 3` active slots conserved).
+  AWAIT_READY(slotPool.updateCapacity(3.0));
+  for (int i = 0; i < 6; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    drainIo();
+  }
+  EXPECT_GE(schedExtA.tasksRunningCount(), 1u);
+  EXPECT_GE(schedExtB.tasksRunningCount(), 1u);
+  EXPECT_EQ(
+      3u, schedExtA.tasksRunningCount() + schedExtB.tasksRunningCount());
+
+  JSON::Object ev;
+  ev.values["scenario_id"] = "S02";
+  ev.values["ext_a_running_at_2_slots"] = extAAtTwoSlots;
+  ev.values["ext_b_running_at_2_slots"] = extBAtTwoSlots;
+  ev.values["ext_a_running_at_3_slots"] = schedExtA.tasksRunningCount();
+  ev.values["ext_b_running_at_3_slots"] = schedExtB.tasksRunningCount();
+  maybeWriteG02Evidence("S02", ev);
+}
+
+
+// G02 S03 (`A1` + `D3-2` — Provider-qualified selectors, non-summing, and
+// duplicate/invalid `ResourceProviderInfo.name` rejection):
+TEST_F(
+    ExternalResourceProviderSimTest,
+    G02_S03_ProviderQualifiedSelectorsNonSummingAndDuplicateNameRejection)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID exA = createExecutorId("exec-s03-a");
+  const ExecutorID exB = createExecutorId("exec-s03-b");
+  const ExecutorID exC = createExecutorId("exec-s03-c");
+  MockExecutor mA(exA), mB(exB), mC(exC);
+  TestContainerizer containerizer({{exA, &mA}, {exB, &mB}, {exC, &mC}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  auto keepRunning = [](ExecutorDriver* driver, const TaskInfo& task) {
+    TaskStatus running;
+    running.mutable_task_id()->CopyFrom(task.task_id());
+    running.set_state(TASK_RUNNING);
+    driver->sendStatusUpdate(running);
+  };
+  for (MockExecutor* ex : {&mA, &mB, &mC}) {
+    EXPECT_CALL(*ex, registered(_, _, _, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*ex, launchTask(_, _))
+      .WillRepeatedly(testing::Invoke(keepRunning));
+    EXPECT_CALL(*ex, shutdown(_)).Times(AtMost(2));
+  }
+
+  // Register `provider_x` (0 credits initially) and `provider_y` (100 credits).
+  SimExternalPool poolX(
+      "provider_x",
+      "credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      0.0,
+      string("x-1"));
+  SimExternalPool poolY(
+      "provider_y",
+      "credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      100.0,
+      string("y-1"));
+  ScopedProcess<SimExternalPool> guardX(&poolX);
+  ScopedProcess<SimExternalPool> guardY(&poolY);
+  poolX.connectTo(controller.get()->pid);
+  poolY.connectTo(controller.get()->pid);
+  Future<mv1::ResourceProviderID> pidXFut = poolX.subscribed();
+  Future<mv1::ResourceProviderID> pidYFut = poolY.subscribed();
+  AWAIT_READY(pidXFut);
+  AWAIT_READY(pidYFut);
+  const string pidX = pidXFut->value();
+  Clock::settle();
+
+  // 1. Verify duplicate external `ResourceProviderInfo.name` ("provider_x") and
+  //    '/'-containing name ("bad/name") are rejected with HTTP 400 BadRequest!
+  auto postRawRpSubscribe = [&](const string& rpName) {
+    mv1::resource_provider::Call call;
+    call.set_type(mv1::resource_provider::Call::SUBSCRIBE);
+    auto* info = call.mutable_subscribe()->mutable_resource_provider_info();
+    info->set_type("org.medios.rp.external.credits");
+    info->set_name(rpName);
+    info->mutable_external()->set_lifecycle(
+        mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE);
+    info->mutable_external()->set_requires_node_publish(false);
+    return process::http::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        basicAuthHeaders(),
+        stringify(JSON::protobuf(call)),
+        APPLICATION_JSON);
+  };
+
+  Future<process::http::Response> dupResp = postRawRpSubscribe("provider_x");
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+      process::http::BadRequest().status, dupResp);
+
+  Future<process::http::Response> slashResp = postRawRpSubscribe("bad/name");
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+      process::http::BadRequest().status, slashResp);
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+
+  // 2. A1 check: Non-external Framework C declaring `min_allocatable_resources`
+  //    `{"credits": 10}` (a node-local resource absent on `node`) MUST NOT have
+  //    `"credits"` stripped and receives 0 offers!
+  ProgrammableExternalScheduler::Config cfgC;
+  cfgC.name = "fw-non-ext-c";
+  cfgC.role = "role_c";
+  cfgC.executorId = "exec-s03-c";
+  cfgC.enableExternal = false;
+  cfgC.minAllocatableDisjuncts = {{{"credits", 10.0}}};
+
+  // 3. D3-2 check: Framework A targeting `"provider_x/credits"` (`50`) stays
+  //    gated while `provider_x == 0` even though `provider_y == 100`!
+  ProgrammableExternalScheduler::Config cfgA;
+  cfgA.name = "fw-prov-x-a";
+  cfgA.role = "role_a";
+  cfgA.executorId = "exec-s03-a";
+  cfgA.enableExternal = true;
+  cfgA.externalResourceNames = {"provider_x/credits"};
+  cfgA.minAllocatableDisjuncts = {{{"cpus", 1.0}, {"provider_x/credits", 50.0}}};
+
+  // 4. D3-2 single-pool non-summing check: Bare-name Framework B requesting
+  //    `{"cpus": 1, "credits": 50}` must NOT sum `25@provider_x + 25@provider_y`!
+  ProgrammableExternalScheduler::Config cfgB;
+  cfgB.name = "fw-bare-b";
+  cfgB.role = "role_b";
+  cfgB.executorId = "exec-s03-b";
+  cfgB.enableExternal = true;
+  cfgB.externalResourceNames = {"credits"};
+  cfgB.minAllocatableDisjuncts = {{{"cpus", 1.0}, {"credits", 50.0}}};
+
+  ProgrammableExternalScheduler schedC(controllerAddr, cfgC);
+  ProgrammableExternalScheduler schedA(controllerAddr, cfgA);
+  ScopedProcess<ProgrammableExternalScheduler> gC(&schedC);
+  ScopedProcess<ProgrammableExternalScheduler> gA(&schedA);
+  AWAIT_READY(schedC.subscribed());
+  AWAIT_READY(schedA.subscribed());
+  Clock::settle();
+
+  for (int i = 0; i < 4; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    drainIo();
+  }
+  EXPECT_EQ(0u, schedC.offerEventsCount());
+  EXPECT_EQ(0u, schedA.offerEventsCount());
+
+  // Set `provider_x = 25` and `provider_y = 25` (`sum = 50`, `max_p = 25 < 50`),
+  // then subscribe bare-name `schedB`: BOTH `schedA` and `schedB` stay gated!
+  AWAIT_READY(poolX.updateCapacity(25.0));
+  AWAIT_READY(poolY.updateCapacity(25.0));
+  os::sleep(Milliseconds(50));
+  Clock::settle();
+  os::sleep(Milliseconds(50));
+  Clock::settle();
+
+  ProgrammableExternalScheduler schedB(controllerAddr, cfgB);
+  ScopedProcess<ProgrammableExternalScheduler> gB(&schedB);
+  AWAIT_READY(schedB.subscribed());
+  Clock::settle();
+
+  for (int i = 0; i < 4; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    drainIo();
+  }
+  EXPECT_EQ(0u, schedC.offerEventsCount());
+  EXPECT_EQ(0u, schedA.offerEventsCount());
+  EXPECT_EQ(0u, schedB.offerEventsCount());
+
+  // Stop bare-name `schedB` now that `25 + 25 < 50` single-pool non-summing is
+  // verified so `schedB` (`autoHandleOffers = false`) does not win and hold the
+  // sole compute node once `provider_x` reaches `60 >= 50`.
+  gB.stop();
+  drainIo();
+
+  // Now refill `provider_x` to `60`: `schedA` wakes up, receives `provider_x`'s
+  // external offer carrying `medios.erp.provider_name = "provider_x"` (and zero
+  // offer from `provider_y`), and launches cleanly!
+  Future<mv1::scheduler::Event::Offers> offersA = schedA.nextOffersEvent();
+  AWAIT_READY(poolX.updateCapacity(60.0));
+  AWAIT_READY(offersA);
+
+  const mv1::Offer* nodeOffA = nullptr;
+  const mv1::Offer* extOffA = nullptr;
+  size_t extOfferCountA = 0;
+  for (const mv1::Offer& o : offersA->offers()) {
+    if (o.has_node_id()) {
+      nodeOffA = &o;
+    } else {
+      extOffA = &o;
+      ++extOfferCountA;
+    }
+  }
+  ASSERT_NE(nullptr, nodeOffA);
+  ASSERT_NE(nullptr, extOffA);
+  EXPECT_EQ(1u, extOfferCountA);
+  EXPECT_SOME_EQ(
+      string("provider_x"),
+      extractOfferTextAttr(*extOffA, "medios.erp.provider_name"));
+
+  Future<mv1::TaskStatus> runA = schedA.nextStatus();
+  AWAIT_READY(schedA.sendAcceptTask(
+      {nodeOffA->id(), extOffA->id()},
+      nodeOffA->node_id(),
+      "s03-qualified-task",
+      carveTaskBundle(
+          *nodeOffA, {extOffA}, {{"cpus", 1.0}}, {{"credits", pidX, 50.0}}),
+      0.0));
+  AWAIT_READY(runA);
+  EXPECT_EQ(mv1::TASK_RUNNING, runA->state());
+  EXPECT_EQ(0u, schedC.offerEventsCount());
+
+  JSON::Object ev;
+  ev.values["scenario_id"] = "S03";
+  ev.values["non_external_fw_c_offers"] = schedC.offerEventsCount();
+  ev.values["duplicate_provider_name_http_status"] = dupResp->code;
+  ev.values["provider_x_attr"] =
+    extractOfferTextAttr(*extOffA, "medios.erp.provider_name").getOrElse("");
+  maybeWriteG02Evidence("S03", ev);
+}
+
+
+// G02 S04 (`A2` + `D4` — Length-prefixed `:` isolation, same-framework TaskID
+// reuse fresh per-launch debit, RP retry idempotency, and 409 settle conflict):
+TEST_F(
+    ExternalResourceProviderSimTest,
+    G02_S04_ColonDelimiterTaskIdReuseAndSettleConflict)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID ex1 = createExecutorId("exec-s04-1");
+  const ExecutorID ex2 = createExecutorId("exec-s04-2");
+  MockExecutor m1(ex1), m2(ex2);
+  TestContainerizer containerizer({{ex1, &m1}, {ex2, &m2}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  mutex claimMutex;
+  vector<string> observedClaimIds;
+  auto runAndFinish = [&claimMutex, &observedClaimIds](
+                          ExecutorDriver* driver, const TaskInfo& task) {
+    foreach (const Label& label, task.labels().labels()) {
+      if (label.key() == "medios.erp.claim_id") {
+        std::lock_guard<mutex> lock(claimMutex);
+        observedClaimIds.push_back(label.value());
+      }
+    }
+    TaskStatus running;
+    running.mutable_task_id()->CopyFrom(task.task_id());
+    running.set_state(TASK_RUNNING);
+    driver->sendStatusUpdate(running);
+
+    TaskStatus finished;
+    finished.mutable_task_id()->CopyFrom(task.task_id());
+    finished.set_state(TASK_FINISHED);
+    driver->sendStatusUpdate(finished);
+  };
+
+  for (MockExecutor* ex : {&m1, &m2}) {
+    EXPECT_CALL(*ex, registered(_, _, _, _)).Times(testing::AnyNumber());
+    EXPECT_CALL(*ex, launchTask(_, _))
+      .WillRepeatedly(testing::Invoke(runAndFinish));
+    EXPECT_CALL(*ex, shutdown(_)).Times(AtMost(2));
+  }
+
+  SimExternalPool pool(
+      "api-credit-pool",
+      "api_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      100.0,
+      string("win-1"));
+  ScopedProcess<SimExternalPool> poolGuard(&pool);
+  pool.connectTo(controller.get()->pid);
+  AWAIT_READY(pool.subscribed());
+  Clock::settle();
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+
+  // 1. A2 delimiter test: FrameworkID "team:a" + TaskID "x" vs FrameworkID
+  //    "team" + TaskID "a:x" (`100 -> 60`).
+  ProgrammableExternalScheduler::Config cfgColon1;
+  cfgColon1.name = "fw-colon-1";
+  cfgColon1.explicitFrameworkId = "team:a";
+  cfgColon1.executorId = "exec-s04-1";
+  cfgColon1.externalResourceNames = {"api_credits"};
+  cfgColon1.minAllocatableDisjuncts = {{{"cpus", 1.0}, {"api_credits", 20.0}}};
+  cfgColon1.autoHandleOffers = true;
+  cfgColon1.maxTasks = 1;
+  cfgColon1.fixedTaskId = "x";
+  cfgColon1.taskSliceReqs = {{"cpus", None(), 1.0}, {"api_credits", None(), 20.0}};
+
+  ProgrammableExternalScheduler schedColon1(controllerAddr, cfgColon1);
+  ScopedProcess<ProgrammableExternalScheduler> gColon1(&schedColon1);
+  AWAIT_READY(schedColon1.subscribed());
+  Future<mv1::TaskStatus> c1Run = schedColon1.nextStatus();
+  Future<mv1::TaskStatus> c1Fin = schedColon1.nextStatus();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(c1Run);
+  AWAIT_READY(c1Fin);
+  EXPECT_EQ(mv1::TASK_FINISHED, c1Fin->state());
+  gColon1.stop();
+  drainIo();
+
+  ProgrammableExternalScheduler::Config cfgColon2 = cfgColon1;
+  cfgColon2.name = "fw-colon-2";
+  cfgColon2.explicitFrameworkId = "team";
+  cfgColon2.executorId = "exec-s04-2";
+  cfgColon2.fixedTaskId = "a:x";
+
+  ProgrammableExternalScheduler schedColon2(controllerAddr, cfgColon2);
+  ScopedProcess<ProgrammableExternalScheduler> gColon2(&schedColon2);
+  AWAIT_READY(schedColon2.subscribed());
+  Future<mv1::TaskStatus> c2Run = schedColon2.nextStatus();
+  Future<mv1::TaskStatus> c2Fin = schedColon2.nextStatus();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(c2Run);
+  AWAIT_READY(c2Fin);
+  EXPECT_EQ(mv1::TASK_FINISHED, c2Fin->state());
+  drainIo();
+
+  Future<double> afterColon = pool.availableCapacity();
+  AWAIT_READY(afterColon);
+  EXPECT_DOUBLE_EQ(60.0, afterColon.get());
+
+  // 2. D4 same-framework TaskID reuse: `schedColon2` (still subscribed as
+  //    `FrameworkID = "team"`) launches a SECOND task reusing `TaskID = "a:x"`!
+  //    Fresh per-launch `claim_id` debits another 20 (`60 -> 40`)!
+  Future<mv1::TaskStatus> reuseRun = schedColon2.nextStatus();
+  Future<mv1::TaskStatus> reuseFin = schedColon2.nextStatus();
+  AWAIT_READY(schedColon2.setMaxTasks(2));
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(reuseRun);
+  AWAIT_READY(reuseFin);
+  EXPECT_EQ(mv1::TASK_FINISHED, reuseFin->state());
+  drainIo();
+
+  Future<double> afterReuse = pool.availableCapacity();
+  AWAIT_READY(afterReuse);
+  EXPECT_DOUBLE_EQ(40.0, afterReuse.get());
+
+  // 3. Verify RP retry idempotency on the most recent `APPLY_OPERATION` (`0`
+  //    extra debit -> balance stays `40`).
+  Future<vector<mv1::resource_provider::Event::ApplyOperation>> hist =
+    pool.applyHistory();
+  AWAIT_READY(hist);
+  ASSERT_EQ(3u, hist->size());
+  Future<mv1::OperationState> replayRes = pool.replayApplyEvent(hist.get()[2]);
+  AWAIT_READY(replayRes);
+  EXPECT_EQ(mv1::OPERATION_FINISHED, replayRes.get());
+
+  Future<double> afterReplay = pool.availableCapacity();
+  AWAIT_READY(afterReplay);
+  EXPECT_DOUBLE_EQ(40.0, afterReplay.get());
+
+  // 4. Verify settlement idempotency + conflict (`D4`):
+  //    - Settle claim #3 with `spent = 12` -> `OK_NEW`, balance `40 -> 48`.
+  //    - Repeat `spent = 12` -> `OK_IDEMPOTENT`, balance `48`.
+  //    - Mismatched `spent = 5` -> `CONFLICT` (`409`), balance stays `48`!
+  string thirdClaimId;
+  {
+    std::lock_guard<mutex> lock(claimMutex);
+    ASSERT_EQ(3u, observedClaimIds.size());
+    EXPECT_NE(observedClaimIds[0], observedClaimIds[1]);
+    EXPECT_NE(observedClaimIds[1], observedClaimIds[2]);
+    thirdClaimId = observedClaimIds[2];
+  }
+
+  Future<ExternalConsumableLedger::SettleOutcome> s1 =
+    pool.settleClaimWithStatus(thirdClaimId, 12.0);
+  AWAIT_READY(s1);
+  EXPECT_EQ(ExternalConsumableLedger::SettleStatus::OK_NEW, s1->status);
+
+  Future<ExternalConsumableLedger::SettleOutcome> s2 =
+    pool.settleClaimWithStatus(thirdClaimId, 12.0);
+  AWAIT_READY(s2);
+  EXPECT_EQ(ExternalConsumableLedger::SettleStatus::OK_IDEMPOTENT, s2->status);
+
+  Future<ExternalConsumableLedger::SettleOutcome> s3 =
+    pool.settleClaimWithStatus(thirdClaimId, 5.0);
+  AWAIT_READY(s3);
+  EXPECT_EQ(ExternalConsumableLedger::SettleStatus::CONFLICT, s3->status);
+
+  Future<double> finalAvail = pool.availableCapacity();
+  AWAIT_READY(finalAvail);
+  EXPECT_DOUBLE_EQ(48.0, finalAvail.get());
+
+  JSON::Object ev;
+  ev.values["scenario_id"] = "S04";
+  ev.values["balance_after_colon_pair"] = afterColon.get();
+  ev.values["balance_after_same_fw_taskid_reuse"] = afterReuse.get();
+  ev.values["balance_after_settle_and_conflict"] = finalAvail.get();
+  maybeWriteG02Evidence("S04", ev);
+}
+
+
+// G02 S05 (`D5-1` — Pre-dispatch crash retention, Controller `/state`
+// `unverified_external_claims` diagnostic exposure, and `spent: 0` recovery):
+TEST_F(
+    ExternalResourceProviderSimTest,
+    G02_S05_CrashWindowRetentionUnverifiedStateExposureAndZeroSpendReconcile)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller1 =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller1);
+
+  StandaloneControllerDetector detector1(controller1.get()->pid);
+
+  const ExecutorID exId = createExecutorId("exec-s05");
+  MockExecutor exec(exId);
+  TestContainerizer containerizer({{exId, &exec}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  EXPECT_CALL(exec, launchTask(_, _)).Times(0);
+
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector1, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+
+  // Epochless consumable pool (`None()` epoch) where retention would be
+  // permanent without operator `/state` visibility + `spent: 0` settlement.
+  SimExternalPool pool(
+      "epochless-credit-pool",
+      "llm_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      1000.0,
+      None());
+  ScopedProcess<SimExternalPool> poolGuard(&pool);
+  AWAIT_READY(pool.setHoldApply(true));
+  AWAIT_READY(pool.setIgnoreAcks(true));
+  pool.connectTo(controller1.get()->pid);
+  Future<mv1::ResourceProviderID> pidFut = pool.subscribed();
+  AWAIT_READY(pidFut);
+  const string poolPid = pidFut->value();
+  Clock::settle();
+
+  ProgrammableExternalScheduler::Config cfg;
+  cfg.name = "fw-s05";
+  cfg.executorId = "exec-s05";
+  cfg.externalResourceNames = {"llm_credits"};
+  cfg.minAllocatableDisjuncts = {{{"cpus", 1.0}, {"llm_credits", 100.0}}};
+
+  const string controllerAddr1 = stringify(controller1.get()->pid.address);
+  ProgrammableExternalScheduler sched(controllerAddr1, cfg);
+  ScopedProcess<ProgrammableExternalScheduler> schedGuard(&sched);
+  Future<mv1::FrameworkID> fwIdFut = sched.subscribed();
+  AWAIT_READY(fwIdFut);
+  Clock::settle();
+
+  Future<mv1::scheduler::Event::Offers> offers = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers);
+
+  const mv1::Offer* nodeOff = nullptr;
+  const mv1::Offer* extOff = nullptr;
+  for (const mv1::Offer& o : offers->offers()) {
+    if (o.has_node_id()) {
+      nodeOff = &o;
+    } else {
+      extOff = &o;
+    }
+  }
+  ASSERT_NE(nullptr, nodeOff);
+  ASSERT_NE(nullptr, extOff);
+
+  Future<mv1::resource_provider::Event::ApplyOperation> heldApply =
+    pool.waitForHeldApply();
+  AWAIT_READY(sched.sendAcceptTask(
+      {nodeOff->id(), extOff->id()},
+      nodeOff->node_id(),
+      "s05-crash-task",
+      carveTaskBundle(
+          *nodeOff, {extOff}, {{"cpus", 1.0}}, {{"llm_credits", poolPid, 100.0}}),
+      0.0));
+  AWAIT_READY(heldApply);
+
+  const string mintedClaimId =
+    heldApply->info().reserve_consumable().claim_id();
+  ASSERT_FALSE(mintedClaimId.empty());
+
+  // Commit the 100-credit claim at the provider (`1000 -> 900`), then crash
+  // Controller 1 BEFORE `RunTaskMessage` reaches the node (`ignoreAcks == true`
+  // keeps the finished operation in `unackedOps_` across failover).
+  schedGuard.stop();
+  controller1->reset();
+  Future<mv1::OperationState> committed = pool.processNextHeldApply();
+  AWAIT_READY(committed);
+  EXPECT_EQ(mv1::OPERATION_FINISHED, committed.get());
+
+  // Start Controller 2, re-enable ACK processing on `pool`, and reconnect.
+  AWAIT_READY(pool.setHoldApply(false));
+  AWAIT_READY(pool.setIgnoreAcks(false));
+  Try<Owned<cluster::Controller>> controller2 =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller2);
+
+  pool.connectTo(controller2.get()->pid);
+  AWAIT_READY(pool.subscribed());
+  drainIo();
+
+  // P6: Controller 2 retains the 100-credit reservation (`900` available, `0`
+  // auto-releases) AND acknowledges the replayed operation (`unackedOpCount=0`).
+  Future<double> retainedAvail = pool.availableCapacity();
+  Future<size_t> releases = pool.releaseCount();
+  Future<size_t> unacked = pool.unackedOpCount();
+  AWAIT_READY(retainedAvail);
+  AWAIT_READY(releases);
+  AWAIT_READY(unacked);
+  EXPECT_DOUBLE_EQ(900.0, retainedAvail.get());
+  EXPECT_EQ(0u, releases.get());
+  EXPECT_EQ(0u, unacked.get());
+
+  // D5-1: Verify Controller 2 exposes the retained claim in `GET /state` under
+  // `unverified_external_claims`!
+  Future<process::http::Response> stateResp = process::http::get(
+      controller2.get()->pid, "state", None(), basicAuthHeaders());
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(process::http::OK().status, stateResp);
+
+  Try<JSON::Object> stateJson = JSON::parse<JSON::Object>(stateResp->body);
+  ASSERT_SOME(stateJson);
+  Result<JSON::Array> unverifiedArr =
+    stateJson->at<JSON::Array>("unverified_external_claims");
+  ASSERT_SOME(unverifiedArr);
+  ASSERT_EQ(1u, unverifiedArr->values.size());
+
+  const JSON::Object& rec = unverifiedArr->values[0].as<JSON::Object>();
+  EXPECT_SOME_EQ(
+      JSON::String("epochless-credit-pool"),
+      rec.at<JSON::String>("pool_name"));
+  EXPECT_SOME_EQ(JSON::String(poolPid), rec.at<JSON::String>("provider_id"));
+  EXPECT_SOME_EQ(
+      JSON::String(mintedClaimId), rec.at<JSON::String>("claim_id"));
+  EXPECT_SOME_EQ(
+      JSON::String(fwIdFut->value()), rec.at<JSON::String>("framework_id"));
+
+  // Operator upstream verification confirms zero spend and reconciles via
+  // `spent = 0.0` settlement -> all `1,000` credits recovered!
+  Future<ExternalConsumableLedger::SettleOutcome> reconciled =
+    pool.settleClaimWithStatus(mintedClaimId, 0.0);
+  AWAIT_READY(reconciled);
+  EXPECT_EQ(ExternalConsumableLedger::SettleStatus::OK_NEW, reconciled->status);
+
+  Future<double> recoveredAvail = pool.availableCapacity();
+  AWAIT_READY(recoveredAvail);
+  EXPECT_DOUBLE_EQ(1000.0, recoveredAvail.get());
+
+  JSON::Object ev;
+  ev.values["scenario_id"] = "S05";
+  ev.values["unverified_claims_exposed_count"] = unverifiedArr->values.size();
+  ev.values["retained_balance_before_reconcile"] = retainedAvail.get();
+  ev.values["balance_after_zero_spend_settle"] = recoveredAvail.get();
+  maybeWriteG02Evidence("S05", ev);
+}
+
+
+// G02 S06 (`A3` + `A4` + `D6` — Epoch rollover Order 1 ungating, Order 2a
+// single-pool held claim, and $K = 2$ multi-pool mid-flight rollover
+// compensation):
+TEST_F(
+    ExternalResourceProviderSimTest,
+    G02_S06_EpochRolloverOrderingsUngatingAndMultiPoolMidFlightCompensation)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID exId = createExecutorId("exec-s06");
+  MockExecutor exec(exId);
+  TestContainerizer containerizer({{exId, &exec}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:1;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  size_t dispatchedCount = 0;
+  EXPECT_CALL(exec, registered(_, _, _, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(exec, launchTask(_, _))
+    .WillRepeatedly(testing::Invoke(
+        [&dispatchedCount](ExecutorDriver* driver, const TaskInfo& task) {
+          ++dispatchedCount;
+          TaskStatus running;
+          running.mutable_task_id()->CopyFrom(task.task_id());
+          running.set_state(TASK_RUNNING);
+          driver->sendStatusUpdate(running);
+        }));
+  EXPECT_CALL(exec, shutdown(_)).Times(AtMost(2));
+
+  SimExternalPool poolA(
+      "alpha-budget",
+      "alpha_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      100.0,
+      string("a-win-1"));
+  SimExternalPool poolB(
+      "beta-budget",
+      "beta_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      100.0,
+      string("b-win-1"));
+  ScopedProcess<SimExternalPool> guardA(&poolA);
+  ScopedProcess<SimExternalPool> guardB(&poolB);
+  poolA.connectTo(controller.get()->pid);
+  poolB.connectTo(controller.get()->pid);
+  Future<mv1::ResourceProviderID> pidAFut = poolA.subscribed();
+  Future<mv1::ResourceProviderID> pidBFut = poolB.subscribed();
+  AWAIT_READY(pidAFut);
+  AWAIT_READY(pidBFut);
+  const string pidA = pidAFut->value();
+  const string pidB = pidBFut->value();
+  Clock::settle();
+
+  ProgrammableExternalScheduler::Config cfg;
+  cfg.name = "fw-s06";
+  cfg.executorId = "exec-s06";
+  cfg.externalResourceNames = {"alpha_credits", "beta_credits"};
+  cfg.minAllocatableDisjuncts = {
+      {{"cpus", 1.0}, {"alpha_credits", 40.0}, {"beta_credits", 30.0}}};
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+  ProgrammableExternalScheduler sched(controllerAddr, cfg);
+  ScopedProcess<ProgrammableExternalScheduler> schedGuard(&sched);
+  AWAIT_READY(sched.subscribed());
+  Clock::settle();
+
+  // --- Sub-scenario 1 (Order 1 + `A3` ungating):
+  // Receive `[node, a-win-1, b-win-1]`, roll over `poolA` to `a-win-2` (which
+  // rescinds `a-win-1` and leaves `b-win-1` held -> role becomes gated because
+  // `b-win-1` holds all 100 `beta_credits`!). Then submit stale `ACCEPT` with
+  // `[node, a-win-1, b-win-1]`: Controller rejects (`TASK_DROPPED` /
+  // `REASON_INVALID_OFFERS`), discards `[node, b-win-1]`, AND `A3` calls
+  // `syncAllFrameworksRoleGating(true)` so a fresh `[node, a-win-2, b-win-1]`
+  // co-offer is immediately emitted WITHOUT advancing the clock!
+  Future<mv1::scheduler::Event::Offers> offers1 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers1);
+
+  const mv1::Offer* n1 = nullptr;
+  const mv1::Offer* a1 = nullptr;
+  const mv1::Offer* b1 = nullptr;
+  for (const mv1::Offer& o : offers1->offers()) {
+    if (o.has_node_id()) {
+      n1 = &o;
+    } else if (
+        extractOfferTextAttr(o, "medios.erp.provider_name") ==
+        Option<string>("alpha-budget")) {
+      a1 = &o;
+    } else {
+      b1 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, n1);
+  ASSERT_NE(nullptr, a1);
+  ASSERT_NE(nullptr, b1);
+
+  Future<mv1::OfferID> rescindA1 = sched.nextRescind();
+  AWAIT_READY(poolA.rolloverEpoch("a-win-2", 100.0));
+  AWAIT_READY(rescindA1);
+  EXPECT_EQ(a1->id(), rescindA1.get());
+  drainIo();
+
+  Future<mv1::TaskStatus> drop1 = sched.nextStatus();
+  Future<mv1::scheduler::Event::Offers> freshOffersAfterOrder1 =
+    sched.nextOffersEvent();
+
+  AWAIT_READY(sched.sendAcceptTask(
+      {n1->id(), a1->id(), b1->id()},
+      n1->node_id(),
+      "s06-order1-stale-task",
+      carveTaskBundle(
+          *n1,
+          {a1, b1},
+          {{"cpus", 1.0}},
+          {{"alpha_credits", pidA, 40.0}, {"beta_credits", pidB, 30.0}}),
+      0.0));
+
+  AWAIT_READY(drop1);
+  EXPECT_EQ(mv1::TASK_DROPPED, drop1->state());
+  EXPECT_EQ(mv1::TaskStatus::REASON_INVALID_OFFERS, drop1->reason());
+  EXPECT_EQ(0u, dispatchedCount);
+
+  // `freshOffersAfterOrder1` arrives without needing `Clock::advance` (`A3`)!
+  AWAIT_READY(freshOffersAfterOrder1);
+
+  // --- Sub-scenario 2 ($K = 2$ mid-flight rollover + `A4` compensation):
+  // Hold `APPLY_OPERATION` at `poolA`, accept `freshOffersAfterOrder1`
+  // (`[n2, a-win-2, b-win-1]`), then roll over `poolB` (`b-win-1 -> b-win-2`)
+  // while `poolA`'s claim is in flight!
+  const mv1::Offer* n2 = nullptr;
+  const mv1::Offer* a2 = nullptr;
+  const mv1::Offer* b2 = nullptr;
+  for (const mv1::Offer& o : freshOffersAfterOrder1->offers()) {
+    if (o.has_node_id()) {
+      n2 = &o;
+    } else if (
+        extractOfferTextAttr(o, "medios.erp.provider_name") ==
+        Option<string>("alpha-budget")) {
+      a2 = &o;
+    } else {
+      b2 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, n2);
+  ASSERT_NE(nullptr, a2);
+  ASSERT_NE(nullptr, b2);
+
+  AWAIT_READY(poolA.setHoldApply(true));
+  Future<mv1::resource_provider::Event::ApplyOperation> heldAlpha =
+    poolA.waitForHeldApply();
+
+  Future<mv1::TaskStatus> drop2 = sched.nextStatus();
+  AWAIT_READY(sched.sendAcceptTask(
+      {n2->id(), a2->id(), b2->id()},
+      n2->node_id(),
+      "s06-multipool-midflight-task",
+      carveTaskBundle(
+          *n2,
+          {a2, b2},
+          {{"cpus", 1.0}},
+          {{"alpha_credits", pidA, 40.0}, {"beta_credits", pidB, 30.0}}),
+      0.0));
+
+  AWAIT_READY(heldAlpha);
+  EXPECT_EQ(
+      "a-win-2",
+      heldAlpha->info().reserve_consumable().accounting_epoch());
+
+  // Roll over `poolB` to `b-win-2` while `poolA`'s claim is still held!
+  AWAIT_READY(poolB.rolloverEpoch("b-win-2", 100.0));
+  drainIo();
+
+  // Release `poolA`'s held `RESERVE_CONSUMABLE` (`OPERATION_FINISHED`):
+  // Controller advances to `poolB`, sends `targetEpoch = "b-win-1"` (`A4`),
+  // `poolB` drops it (`OPERATION_DROPPED`), Controller sends
+  // `RELEASE_CONSUMABLE` to `poolA`, and emits `TASK_DROPPED` (`0` dispatch)!
+  AWAIT_READY(poolA.setHoldApply(false));
+  Future<mv1::OperationState> alphaState = poolA.processNextHeldApply();
+  AWAIT_READY(alphaState);
+  EXPECT_EQ(mv1::OPERATION_FINISHED, alphaState.get());
+
+  AWAIT_READY(drop2);
+  EXPECT_EQ(mv1::TASK_DROPPED, drop2->state());
+  EXPECT_EQ(mv1::TaskStatus::REASON_RESOURCES_UNKNOWN, drop2->reason());
+  EXPECT_EQ(0u, dispatchedCount);
+  drainIo();
+
+  Future<size_t> alphaReleases = poolA.releaseCount();
+  Future<double> alphaAvail = poolA.availableCapacity();
+  Future<double> betaAvail = poolB.availableCapacity();
+  Future<vector<mv1::resource_provider::Event::ApplyOperation>> betaHist =
+    poolB.applyHistory();
+  AWAIT_READY(alphaReleases);
+  AWAIT_READY(alphaAvail);
+  AWAIT_READY(betaAvail);
+  AWAIT_READY(betaHist);
+
+  EXPECT_EQ(1u, alphaReleases.get());
+  EXPECT_DOUBLE_EQ(100.0, alphaAvail.get());
+  EXPECT_DOUBLE_EQ(100.0, betaAvail.get());
+  ASSERT_EQ(1u, betaHist->size());
+  EXPECT_EQ(
+      "b-win-1",
+      betaHist.get()[0].info().reserve_consumable().accounting_epoch());
+
+  // Finally verify a clean post-rollover task under `(a-win-2, b-win-2)` runs!
+  Future<mv1::scheduler::Event::Offers> offers3 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers3);
+
+  const mv1::Offer* n3 = nullptr;
+  const mv1::Offer* a3 = nullptr;
+  const mv1::Offer* b3 = nullptr;
+  for (const mv1::Offer& o : offers3->offers()) {
+    if (o.has_node_id()) {
+      n3 = &o;
+    } else if (
+        extractOfferTextAttr(o, "medios.erp.provider_name") ==
+        Option<string>("alpha-budget")) {
+      a3 = &o;
+    } else {
+      b3 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, n3);
+  ASSERT_NE(nullptr, a3);
+  ASSERT_NE(nullptr, b3);
+
+  Future<mv1::TaskStatus> run3 = sched.nextStatus();
+  AWAIT_READY(sched.sendAcceptTask(
+      {n3->id(), a3->id(), b3->id()},
+      n3->node_id(),
+      "s06-post-rollover-ok",
+      carveTaskBundle(
+          *n3,
+          {a3, b3},
+          {{"cpus", 1.0}},
+          {{"alpha_credits", pidA, 40.0}, {"beta_credits", pidB, 30.0}}),
+      0.0));
+  AWAIT_READY(run3);
+  EXPECT_EQ(mv1::TASK_RUNNING, run3->state());
+  EXPECT_EQ(1u, dispatchedCount);
+
+  JSON::Object ev;
+  ev.values["scenario_id"] = "S06";
+  ev.values["order1_auto_ungated_without_clock_tick"] = true;
+  ev.values["multipool_beta_sent_epoch"] =
+    betaHist.get()[0].info().reserve_consumable().accounting_epoch();
+  ev.values["multipool_alpha_releases"] = alphaReleases.get();
+  ev.values["multipool_beta_win2_balance"] = betaAvail.get();
+  maybeWriteG02Evidence("S06", ev);
 }
 
 } // namespace tests {

@@ -72,11 +72,13 @@
 #include "logging/logging.hpp"
 
 #include "resource_provider/detector.hpp"
+#include "resource_provider/external_ledger.hpp"
 
 using medios::ContentType;
 
 using medios::internal::ConstantEndpointDetector;
 using medios::internal::EndpointDetector;
+using medios::resource_provider::ExternalConsumableLedger;
 
 using medios::v1::Attribute;
 using medios::v1::Offer;
@@ -97,6 +99,7 @@ using process::Owned;
 using process::Process;
 
 using process::http::BadRequest;
+using process::http::Conflict;
 using process::http::MethodNotAllowed;
 using process::http::NotFound;
 using process::http::OK;
@@ -152,6 +155,9 @@ Try<vector<PoolConfig>> parsePoolConfigs(const string& spec)
       const string val = strings::trim(kv[1]);
 
       if (key == "name") {
+        if (val.find('/') != string::npos) {
+          return Error("Pool name '" + val + "' must not contain '/'");
+        }
         cfg.name = val;
         hasName = !val.empty();
       } else if (key == "resource") {
@@ -328,15 +334,6 @@ public:
 class ExternalPoolActor : public Process<ExternalPoolActor>
 {
 public:
-  struct ClaimEntry
-  {
-    string claimId;
-    string epoch;
-    double reserved = 0.0;
-    double spent = 0.0;
-    bool released = false;
-  };
-
   ExternalPoolActor(
       const PoolConfig& config,
       const URL& controllerRpUrl,
@@ -349,8 +346,7 @@ public:
       stateFilePath_(path::join(workDir, config.name + ".json")),
       contentType_(contentType),
       authToken_(authToken),
-      grossCapacity_(config.initialCapacity),
-      epoch_(config.initialEpoch),
+      ledger_(config.initialCapacity, config.initialEpoch),
       resourceVersion_(id::UUID::random())
   {
     info_.set_type("org.medios.rp.external." + config.resourceName);
@@ -358,8 +354,8 @@ public:
     ResourceProviderInfo::ExternalInfo* ext = info_.mutable_external();
     ext->set_lifecycle(config.lifecycle);
     ext->set_requires_node_publish(false);
-    if (epoch_.isSome()) {
-      ext->set_accounting_epoch(epoch_.get());
+    if (ledger_.epoch().isSome()) {
+      ext->set_accounting_epoch(ledger_.epoch().get());
     }
     for (const auto& kv : config.requiredNodeAttributes) {
       Attribute* attr = ext->add_required_node_attributes();
@@ -374,9 +370,13 @@ public:
     return process::dispatch(self(), &Self::_stateJson);
   }
 
-  Future<Try<Nothing>> settle(const string& claimId, double spent)
+  Future<ExternalConsumableLedger::SettleOutcome> settle(
+      const string& claimId,
+      double spent,
+      const Option<string>& targetEpoch)
   {
-    return process::dispatch(self(), &Self::_settle, claimId, spent);
+    return process::dispatch(
+        self(), &Self::_settle, claimId, spent, targetEpoch);
   }
 
   Future<Try<Nothing>> refill(double newGrossCapacity)
@@ -414,16 +414,9 @@ private:
   double computeAvailable() const
   {
     if (config_.lifecycle == ResourceProviderInfo::ExternalInfo::REUSABLE) {
-      return grossCapacity_;
+      return ledger_.grossCapacity();
     }
-
-    double committed = 0.0;
-    foreachvalue (const ClaimEntry& claim, claims_) {
-      if (epoch_.isNone() || claim.epoch == epoch_.get()) {
-        committed += claim.released ? claim.spent : claim.reserved;
-      }
-    }
-    return std::max(0.0, grossCapacity_ - committed);
+    return ledger_.available();
   }
 
   void loadCheckpoint()
@@ -453,46 +446,18 @@ private:
 
     Result<JSON::Number> cap = obj->at<JSON::Number>("gross_capacity");
     if (cap.isSome()) {
-      grossCapacity_ = cap->as<double>();
+      ledger_.setGrossCapacity(cap->as<double>());
     }
 
     Result<JSON::String> savedEpoch = obj->at<JSON::String>("accounting_epoch");
     if (savedEpoch.isSome() && !savedEpoch->value.empty()) {
-      epoch_ = savedEpoch->value;
+      ledger_.setEpoch(savedEpoch->value);
       info_.mutable_external()->set_accounting_epoch(savedEpoch->value);
     }
 
     Result<JSON::Array> savedClaims = obj->at<JSON::Array>("claims");
     if (savedClaims.isSome()) {
-      for (const JSON::Value& v : savedClaims->values) {
-        if (!v.is<JSON::Object>()) {
-          continue;
-        }
-        const JSON::Object& c = v.as<JSON::Object>();
-        ClaimEntry entry;
-        Result<JSON::String> cid = c.at<JSON::String>("claim_id");
-        if (!cid.isSome()) {
-          continue;
-        }
-        entry.claimId = cid->value;
-        Result<JSON::String> cep = c.at<JSON::String>("epoch");
-        if (cep.isSome()) {
-          entry.epoch = cep->value;
-        }
-        Result<JSON::Number> cres = c.at<JSON::Number>("reserved");
-        if (cres.isSome()) {
-          entry.reserved = cres->as<double>();
-        }
-        Result<JSON::Number> cspent = c.at<JSON::Number>("spent");
-        if (cspent.isSome()) {
-          entry.spent = cspent->as<double>();
-        }
-        Result<JSON::Boolean> crel = c.at<JSON::Boolean>("released");
-        if (crel.isSome()) {
-          entry.released = crel->value;
-        }
-        claims_.put(entry.claimId, entry);
-      }
+      ledger_.loadJsonArray(savedClaims.get());
     }
   }
 
@@ -504,22 +469,11 @@ private:
     }
     root.values["name"] = config_.name;
     root.values["resource"] = config_.resourceName;
-    root.values["gross_capacity"] = grossCapacity_;
-    if (epoch_.isSome()) {
-      root.values["accounting_epoch"] = epoch_.get();
+    root.values["gross_capacity"] = ledger_.grossCapacity();
+    if (ledger_.epoch().isSome()) {
+      root.values["accounting_epoch"] = ledger_.epoch().get();
     }
-
-    JSON::Array claimsArr;
-    foreachvalue (const ClaimEntry& entry, claims_) {
-      JSON::Object c;
-      c.values["claim_id"] = entry.claimId;
-      c.values["epoch"] = entry.epoch;
-      c.values["reserved"] = entry.reserved;
-      c.values["spent"] = entry.spent;
-      c.values["released"] = entry.released;
-      claimsArr.values.push_back(std::move(c));
-    }
-    root.values["claims"] = std::move(claimsArr);
+    root.values["claims"] = ledger_.toJsonArray();
 
     const string tmpPath = stateFilePath_ + ".tmp";
     Try<Nothing> written = os::write(tmpPath, stringify(root));
@@ -544,60 +498,43 @@ private:
     if (boundControllerId_.isSome()) {
       out.values["controller_id"] = boundControllerId_.get();
     }
-    if (epoch_.isSome()) {
-      out.values["accounting_epoch"] = epoch_.get();
+    if (ledger_.epoch().isSome()) {
+      out.values["accounting_epoch"] = ledger_.epoch().get();
     }
     const double avail = computeAvailable();
-    out.values["gross_capacity"] = grossCapacity_;
+    out.values["gross_capacity"] = ledger_.grossCapacity();
     out.values["available_capacity"] = avail;
     out.values["available_balance"] = avail;
-
-    JSON::Array claimsArr;
-    foreachvalue (const ClaimEntry& entry, claims_) {
-      JSON::Object c;
-      c.values["claim_id"] = entry.claimId;
-      c.values["epoch"] = entry.epoch;
-      c.values["reserved"] = entry.reserved;
-      c.values["spent"] = entry.spent;
-      c.values["released"] = entry.released;
-      claimsArr.values.push_back(std::move(c));
-    }
-    out.values["claims"] = std::move(claimsArr);
+    out.values["claims"] = ledger_.toJsonArray();
     return out;
   }
 
-  Try<Nothing> _settle(const string& claimId, double spent)
+  ExternalConsumableLedger::SettleOutcome _settle(
+      const string& claimId,
+      double spent,
+      const Option<string>& targetEpoch)
   {
     if (config_.lifecycle != ResourceProviderInfo::ExternalInfo::CONSUMABLE) {
-      return Error("Pool '" + config_.name + "' is not CONSUMABLE");
-    }
-    if (!claims_.contains(claimId)) {
-      return Error("Unknown claim_id '" + claimId + "'");
-    }
-    if (spent < 0.0) {
-      return Error("Spent amount must be non-negative");
+      return ExternalConsumableLedger::SettleOutcome{
+          ExternalConsumableLedger::SettleStatus::BAD_REQUEST,
+          "Pool '" + config_.name + "' is not CONSUMABLE"};
     }
 
-    ClaimEntry& entry = claims_.at(claimId);
-    if (spent > entry.reserved + 1e-9) {
-      return Error(
-          "Spent amount (" + stringify(spent) + ") exceeds reserved (" +
-          stringify(entry.reserved) + ")");
+    ExternalConsumableLedger::SettleOutcome outcome =
+      ledger_.settle(claimId, spent, targetEpoch);
+    if (outcome.status == ExternalConsumableLedger::SettleStatus::OK_NEW) {
+      resourceVersion_ = id::UUID::random();
+      Try<Nothing> saved = saveCheckpoint();
+      if (saved.isError()) {
+        return ExternalConsumableLedger::SettleOutcome{
+            ExternalConsumableLedger::SettleStatus::BAD_REQUEST,
+            saved.error()};
+      }
+      if (subscribed_) {
+        sendUpdateState();
+      }
     }
-
-    entry.spent = std::min(entry.reserved, spent);
-    entry.released = true;
-    resourceVersion_ = id::UUID::random();
-
-    Try<Nothing> saved = saveCheckpoint();
-    if (saved.isError()) {
-      return saved;
-    }
-
-    if (subscribed_) {
-      sendUpdateState();
-    }
-    return Nothing();
+    return outcome;
   }
 
   Try<Nothing> _refill(double newGrossCapacity)
@@ -606,7 +543,7 @@ private:
       return Error("Capacity must be non-negative");
     }
 
-    grossCapacity_ = newGrossCapacity;
+    ledger_.setGrossCapacity(newGrossCapacity);
     resourceVersion_ = id::UUID::random();
 
     Try<Nothing> saved = saveCheckpoint();
@@ -629,9 +566,8 @@ private:
       return Error("Capacity must be non-negative");
     }
 
-    epoch_ = newEpoch;
+    ledger_.rollover(newEpoch, newGrossCapacity);
     info_.mutable_external()->set_accounting_epoch(newEpoch);
-    grossCapacity_ = newGrossCapacity;
     resourceVersion_ = id::UUID::random();
 
     Try<Nothing> saved = saveCheckpoint();
@@ -718,8 +654,8 @@ private:
     Call::UpdateState* update = call.mutable_update_state();
     update->mutable_resource_version_uuid()->set_value(
         resourceVersion_.toBytes());
-    if (epoch_.isSome()) {
-      update->set_accounting_epoch(epoch_.get());
+    if (ledger_.epoch().isSome()) {
+      update->set_accounting_epoch(ledger_.epoch().get());
     }
 
     const double avail = computeAvailable();
@@ -771,34 +707,36 @@ private:
         requested += r.scalar().value();
       }
 
-      if (epoch_.isSome() && opEpoch != epoch_.get()) {
-        resultState = OperationState::OPERATION_DROPPED;
-        errMessage = "Mismatched accounting_epoch";
-      } else if (!claims_.contains(claimId)) {
-        if (computeAvailable() + 1e-9 < requested) {
-          resultState = OperationState::OPERATION_FAILED;
-          errMessage = "Insufficient available consumable capacity";
-        } else {
-          ClaimEntry entry;
-          entry.claimId = claimId;
-          entry.epoch = opEpoch;
-          entry.reserved = requested;
-          claims_.put(claimId, entry);
+      ExternalConsumableLedger::ReserveOutcome outcome =
+        ledger_.reserve(claimId, opEpoch, requested);
+      switch (outcome.status) {
+        case ExternalConsumableLedger::ReserveStatus::COMMITTED_NEW: {
           resourceVersion_ = id::UUID::random();
-
           Try<Nothing> saved = saveCheckpoint();
           if (saved.isError()) {
-            claims_.erase(claimId);
+            ledger_.eraseClaim(opEpoch, claimId);
             resultState = OperationState::OPERATION_FAILED;
             errMessage = "Checkpoint write failed: " + saved.error();
           }
+          break;
         }
+        case ExternalConsumableLedger::ReserveStatus::COMMITTED_IDEMPOTENT:
+          break;
+        case ExternalConsumableLedger::ReserveStatus::DROPPED_EPOCH_MISMATCH:
+          resultState = OperationState::OPERATION_DROPPED;
+          errMessage = outcome.message;
+          break;
+        case ExternalConsumableLedger::ReserveStatus::FAILED_INSUFFICIENT:
+          resultState = OperationState::OPERATION_FAILED;
+          errMessage = outcome.message;
+          break;
       }
     } else if (opInfo.type() == Offer::Operation::RELEASE_CONSUMABLE) {
-      const string& claimId = opInfo.release_consumable().claim_id();
-      if (claims_.contains(claimId) && !claims_.at(claimId).released) {
-        claims_.at(claimId).spent = 0.0;
-        claims_.at(claimId).released = true;
+      const auto& release = opInfo.release_consumable();
+      const Option<string> opEpoch = release.has_accounting_epoch()
+        ? Option<string>(release.accounting_epoch())
+        : None();
+      if (ledger_.release(release.claim_id(), opEpoch)) {
         resourceVersion_ = id::UUID::random();
         saveCheckpoint();
       }
@@ -884,13 +822,11 @@ private:
   const Option<string> authToken_;
 
   ResourceProviderInfo info_;
-  double grossCapacity_ = 0.0;
-  Option<string> epoch_;
+  ExternalConsumableLedger ledger_;
   id::UUID resourceVersion_;
   Option<string> boundControllerId_;
   bool subscribed_ = false;
 
-  hashmap<string, ClaimEntry> claims_;
   hashmap<id::UUID, Operation> unackedOps_;
   Owned<Driver> driver_;
 };
@@ -980,13 +916,26 @@ private:
       return NotFound("Unknown pool '" + poolName->value + "'");
     }
 
+    Option<string> targetEpoch;
+    Result<JSON::String> epochField = body->at<JSON::String>("epoch");
+    if (epochField.isSome() && !epochField->value.empty()) {
+      targetEpoch = epochField->value;
+    }
+
     return pools_.at(poolName->value)
-      ->settle(claimId->value, spent->as<double>())
-      .then([](const Try<Nothing>& res) -> Response {
-        if (res.isError()) {
-          return BadRequest(res.error());
+      ->settle(claimId->value, spent->as<double>(), targetEpoch)
+      .then([](const ExternalConsumableLedger::SettleOutcome& res) -> Response {
+        switch (res.status) {
+          case ExternalConsumableLedger::SettleStatus::OK_NEW:
+          case ExternalConsumableLedger::SettleStatus::OK_IDEMPOTENT:
+            return OK("{\"settled\":true}\n");
+          case ExternalConsumableLedger::SettleStatus::CONFLICT:
+            return Conflict(res.message);
+          case ExternalConsumableLedger::SettleStatus::NOT_FOUND:
+          case ExternalConsumableLedger::SettleStatus::BAD_REQUEST:
+            return BadRequest(res.message);
         }
-        return OK("{\"settled\":true}\n");
+        return BadRequest(res.message);
       });
   }
 

@@ -4082,9 +4082,13 @@ void Controller::accept(
     // notifications.
 
     // Discard existing offers.
+    bool discardedExternalOffer = false;
     foreach (const OfferID& offerId, accept.offer_ids()) {
       Offer* offer = getOffer(offerId);
       if (offer != nullptr) {
+        if (!offer->has_node_id()) {
+          discardedExternalOffer = true;
+        }
         discardOffer(offer);
       } else {
         // If the offer was not in our offer set, then this offer is no
@@ -4092,6 +4096,10 @@ void Controller::accept(
         LOG(WARNING) << "Ignoring accept of offer " << offerId
                      << " since it is no longer valid";
       }
+    }
+
+    if (discardedExternalOffer) {
+      externalResources->syncAllFrameworksRoleGating(true);
     }
 
     LOG(WARNING) << "ACCEPT call used invalid offers '" << accept.offer_ids()
@@ -7834,7 +7842,7 @@ void Controller::updateFramework(
   // the frameworks from the added/removed roles, respectively.
   allocator->updateFramework(
       framework->id(),
-      externalResources->projectNodeOfferFilters(frameworkInfo),
+      externalResources->projectAndRecordNodeOfferFilters(frameworkInfo),
       std::move(allocatorOptions));
 
   // Rescind offers allocated to the roles that were removed.
@@ -10521,7 +10529,7 @@ void Controller::addFramework(
 
   allocator->addFramework(
       framework->id(),
-      externalResources->projectNodeOfferFilters(framework->info),
+      externalResources->projectAndRecordNodeOfferFilters(framework->info),
       framework->usedResources,
       framework->active(),
       std::move(allocatorOptions));

@@ -15,6 +15,7 @@
 // limitations under the License
 
 #include "controller/controller.hpp"
+#include "controller/external_resources.hpp"
 #include "controller/stores.hpp"
 
 #include <string>
@@ -965,6 +966,31 @@ pair<Response, Option<Controller::ReadOnlyHandler::PostProcessing>>
     // Unregistered frameworks are no longer possible. We emit an
     // empty array for the sake of backward compatibility.
     writer->field("unregistered_frameworks", [](JSON::ArrayWriter*) {});
+
+    if (approvers->approved<VIEW_FLAGS>() &&
+        controller->externalResources.get() != nullptr) {
+      writer->field(
+          "unverified_external_claims",
+          [controller](JSON::ArrayWriter* writer) {
+            for (const auto& record :
+                 controller->externalResources->unverifiedClaims()) {
+              writer->element([&record](JSON::ObjectWriter* writer) {
+                writer->field("provider_id", record.providerId.value());
+                writer->field("pool_name", record.poolName);
+                writer->field("operation_uuid", record.operationUuid);
+                writer->field("claim_id", record.claimId);
+                if (record.frameworkId.isSome()) {
+                  writer->field("framework_id", record.frameworkId->value());
+                }
+                if (record.accountingEpoch.isSome()) {
+                  writer->field(
+                      "accounting_epoch", record.accountingEpoch.get());
+                }
+                writer->field("resources", record.resources);
+              });
+            }
+          });
+    }
   };
 
   return pair<Response, Option<Controller::ReadOnlyHandler::PostProcessing>>(

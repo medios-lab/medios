@@ -17,6 +17,7 @@
 #ifndef __CONTROLLER_EXTERNAL_RESOURCES_HPP__
 #define __CONTROLLER_EXTERNAL_RESOURCES_HPP__
 
+#include <deque>
 #include <set>
 #include <string>
 #include <utility>
@@ -63,6 +64,17 @@ struct Node;
 class ExternalResourceCoordinator
 {
 public:
+  struct UnverifiedClaimRecord
+  {
+    ResourceProviderID providerId;
+    std::string poolName;
+    std::string operationUuid;
+    Option<FrameworkID> frameworkId;
+    std::string claimId;
+    Option<std::string> accountingEpoch;
+    Resources resources;
+  };
+
   explicit ExternalResourceCoordinator(Controller* controller);
   ~ExternalResourceCoordinator();
 
@@ -72,6 +84,11 @@ public:
 
   void initialize(const Registry& registry);
   void finalize();
+
+  const std::deque<UnverifiedClaimRecord>& unverifiedClaims() const
+  {
+    return unverifiedClaims_;
+  }
 
   process::Future<process::http::Response> api(
       const process::http::Request& request,
@@ -90,9 +107,12 @@ public:
 
   // Projects `FrameworkInfo.offer_filters` onto node-scoped resource names so
   // `HierarchicalDRFAllocator` skips incompatible hardware nodes without
-  // rejecting external resource names absent from node totals.
+  // rejecting external resource names absent from node totals, pruning
+  // alternatives whose external requirements are currently unsatisfiable.
   FrameworkInfo projectNodeOfferFilters(
       const FrameworkInfo& frameworkInfo) const;
+  FrameworkInfo projectAndRecordNodeOfferFilters(
+      const FrameworkInfo& frameworkInfo);
 
   // Recomputes sorter-level external gating for one or all active frameworks.
   void syncFrameworkRoleGating(
@@ -196,6 +216,7 @@ private:
   {
     ResourceProviderID providerId;
     Resources resources;
+    Option<std::string> targetEpoch;
     Option<std::string> committedEpoch;
     Option<UUID> operationUuid;
     bool committed = false;
@@ -220,6 +241,22 @@ private:
 
   Resources computeOfferable(const PoolState& pool) const;
   bool nodeSatisfiesPool(const Node* node, const PoolState& pool) const;
+  bool isExternalFilterKey(
+      const FrameworkInfo& frameworkInfo,
+      const std::string& key) const;
+  bool externalRequirementsSatisfiable(
+      const FrameworkInfo& frameworkInfo,
+      const std::string& role,
+      const OfferFilters::ResourceQuantities& extReqs,
+      const Node* optionalNode) const;
+  bool externalSelectorHasOfferable(
+      const FrameworkInfo& frameworkInfo,
+      const std::string& role,
+      const std::string& selectorToken,
+      const Node* optionalNode) const;
+  bool hasStaticPoolMatchOnNode(
+      const Node* node,
+      const std::string& selectorToken) const;
   bool roleExternallySatisfiable(
       const Framework& framework,
       const std::string& role) const;
@@ -267,6 +304,9 @@ private:
   hashmap<UUID, uint64_t> opToLaunchId_;
 
   hashmap<FrameworkID, std::set<std::string>> lastGatedRoles_;
+  hashmap<FrameworkID, FrameworkInfo> lastProjectedInfo_;
+  std::deque<UnverifiedClaimRecord> unverifiedClaims_;
+  hashset<UUID> recordedUnverifiedOps_;
 };
 
 } // namespace controller {

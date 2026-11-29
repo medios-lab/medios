@@ -207,10 +207,10 @@ Cluster-wide external pools (such as reusable concurrency slots `llm_slots` and 
 
 To receive coordinated external offers alongside node compute in a **single `OFFERS` event** (with zero cross-event offer buffering):
 
-1. Opt into `EXTERNAL_RESOURCES` and `MULTI_ROLE` on `FrameworkInfo.capabilities`, list required pool names in `FrameworkInfo.external_resource_names`, and declare your minimum per-task bundle (e.g. `cpus`, `mem`, `llm_slots`, `llm_credits`) in `FrameworkInfo.offer_filters[<role>].min_allocatable_resources`.
-2. When an `OFFERS` event arrives, inspect that event alone: node offers carry `node_id`, while co-offered external pool offers omit `node_id` and carry `provider_id` on each `Resource`.
+1. Opt into `EXTERNAL_RESOURCES` and `MULTI_ROLE` on `FrameworkInfo.capabilities`, list required pool selectors (`<resource_name>` or `<provider_name>/<resource_name>`) in `FrameworkInfo.external_resource_names`, and declare your minimum per-task bundle (e.g. `cpus`, `mem`, `llm_slots`, `llm_credits` or `provider_x/credits`) in `FrameworkInfo.offer_filters[<role>].min_allocatable_resources`.
+2. When an `OFFERS` event arrives, inspect that event alone: node offers carry `node_id`, while co-offered external pool offers omit `node_id`, carry `Offer.attributes["medios.erp.provider_name"]`, and carry `provider_id` on each `Resource`.
 3. Carve the compute subset from a node offer and the external subset from each external offer (preserving `provider_id`), and submit one `ACCEPT` listing `[node_offer_id, external_offer_ids...]` with a single-task `LAUNCH`.
-4. For `CONSUMABLE` pools, the controller reserves the task's claim (`<framework_id>:<task_id>`) before dispatching the task to the node and exports `MEDIOS_ERP_CLAIM_ID` (and `medios.erp.claim_id` on `TaskInfo.labels`) so the task or service can settle actual spend and release unused budget. See [docs/design/ERP-V2-PROTOCOL-SPEC.md](docs/design/ERP-V2-PROTOCOL-SPEC.md).
+4. For `CONSUMABLE` pools, the controller reserves a fresh per-launch opaque claim (`<fw_len>:<framework_id>:<task_len>:<task_id>:<launch_uuid>`) before dispatching the task to the node and exports `MEDIOS_ERP_CLAIM_ID` (and `medios.erp.claim_id` on `TaskInfo.labels`) so the task or service can settle actual spend and release unused budget via `/provider/settle`. See [docs/design/ERP-V2-PROTOCOL-SPEC.md](docs/design/ERP-V2-PROTOCOL-SPEC.md).
 
 ## Idempotency, retries, and failures
 

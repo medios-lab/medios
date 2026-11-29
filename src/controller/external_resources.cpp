@@ -17,8 +17,10 @@
 #include "controller/external_resources.hpp"
 
 #include <algorithm>
+#include <functional>
 
 #include <medios/attributes.hpp>
+#include <medios/type_utils.hpp>
 
 #include <process/clock.hpp>
 #include <process/defer.hpp>
@@ -28,6 +30,7 @@
 #include <stout/foreach.hpp>
 #include <stout/stringify.hpp>
 #include <stout/utils.hpp>
+#include <stout/uuid.hpp>
 
 #include "common/protobuf_utils.hpp"
 #include "common/resources_utils.hpp"
@@ -63,18 +66,43 @@ namespace controller {
 namespace {
 
 constexpr Duration DEFAULT_EXTERNAL_OFFER_TIMEOUT = Seconds(5);
+constexpr size_t MAX_UNVERIFIED_EXTERNAL_CLAIMS = 1000;
+
+
+struct ExternalSelector
+{
+  Option<string> providerName;
+  string resourceName;
+};
+
+
+ExternalSelector parseExternalSelector(const string& token)
+{
+  const size_t slash = token.find('/');
+  if (slash == string::npos) {
+    return ExternalSelector{None(), token};
+  }
+  return ExternalSelector{
+      token.substr(0, slash),
+      token.substr(slash + 1)};
+}
 
 
 bool frameworkMatchesExternalResource(
     const FrameworkInfo& frameworkInfo,
+    const string& poolName,
     const string& resourceName)
 {
   if (frameworkInfo.external_resource_names().empty()) {
     return true;
   }
 
+  const string qualified = poolName.empty()
+    ? resourceName
+    : (poolName + "/" + resourceName);
+
   foreach (const string& allowed, frameworkInfo.external_resource_names()) {
-    if (allowed == resourceName) {
+    if (allowed == resourceName || allowed == qualified) {
       return true;
     }
   }
@@ -193,6 +221,9 @@ void ExternalResourceCoordinator::finalize()
   grantOffers_.clear();
   coOfferedNodeOffers_.clear();
   lastGatedRoles_.clear();
+  lastProjectedInfo_.clear();
+  unverifiedClaims_.clear();
+  recordedUnverifiedOps_.clear();
 
   manager_.reset();
 }
@@ -306,19 +337,192 @@ Resources ExternalResourceCoordinator::filterExternalResources(
 }
 
 
+bool ExternalResourceCoordinator::isExternalFilterKey(
+    const FrameworkInfo& frameworkInfo,
+    const string& key) const
+{
+  const protobuf::framework::Capabilities caps(frameworkInfo.capabilities());
+  if (!caps.externalResources) {
+    return false;
+  }
+
+  if (key.find('/') != string::npos) {
+    return true;
+  }
+
+  if (!frameworkInfo.external_resource_names().empty()) {
+    foreach (const string& allowed, frameworkInfo.external_resource_names()) {
+      if (allowed == key || parseExternalSelector(allowed).resourceName == key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return knownResourceNames_.contains(key);
+}
+
+
+bool ExternalResourceCoordinator::externalRequirementsSatisfiable(
+    const FrameworkInfo& frameworkInfo,
+    const string& role,
+    const OfferFilters::ResourceQuantities& extReqs,
+    const Node* optionalNode) const
+{
+  vector<pair<ExternalSelector, double>> reqList;
+  reqList.reserve(extReqs.quantities().size());
+  foreach (const auto& qPair, extReqs.quantities()) {
+    if (qPair.second.value() > 0.0) {
+      reqList.emplace_back(
+          parseExternalSelector(qPair.first),
+          qPair.second.value());
+    }
+  }
+
+  if (reqList.empty()) {
+    return true;
+  }
+
+  struct CandidatePool
+  {
+    string name;
+    hashmap<string, double> scalars;
+  };
+
+  vector<CandidatePool> candidates;
+  foreachvalue (const PoolState& pool, pools_) {
+    if (!pool.subscribed || pool.resourceVersion.isNone()) {
+      continue;
+    }
+    if (optionalNode != nullptr && !nodeSatisfiesPool(optionalNode, pool)) {
+      continue;
+    }
+
+    const Resources avail = computeOfferable(pool).allocatableTo(role);
+    if (avail.empty()) {
+      continue;
+    }
+
+    CandidatePool cand;
+    cand.name = pool.info.name();
+    foreach (const string& resName, avail.names()) {
+      const double v =
+        avail.get<Value::Scalar>(resName).getOrElse(Value::Scalar()).value();
+      if (v > 0.0) {
+        cand.scalars[resName] = v;
+      }
+    }
+    if (!cand.scalars.empty()) {
+      candidates.push_back(std::move(cand));
+    }
+  }
+
+  std::function<bool(size_t)> matchFrom = [&](size_t idx) -> bool {
+    if (idx >= reqList.size()) {
+      return true;
+    }
+
+    const ExternalSelector& sel = reqList[idx].first;
+    const double needed = reqList[idx].second;
+
+    for (CandidatePool& cand : candidates) {
+      if (sel.providerName.isSome() && cand.name != sel.providerName.get()) {
+        continue;
+      }
+      if (!frameworkMatchesExternalResource(
+              frameworkInfo, cand.name, sel.resourceName)) {
+        continue;
+      }
+      if (!cand.scalars.contains(sel.resourceName)) {
+        continue;
+      }
+      double& have = cand.scalars.at(sel.resourceName);
+      if (have + 1e-9 < needed) {
+        continue;
+      }
+
+      have -= needed;
+      if (matchFrom(idx + 1)) {
+        have += needed;
+        return true;
+      }
+      have += needed;
+    }
+
+    return false;
+  };
+
+  return matchFrom(0);
+}
+
+
+bool ExternalResourceCoordinator::externalSelectorHasOfferable(
+    const FrameworkInfo& frameworkInfo,
+    const string& role,
+    const string& selectorToken,
+    const Node* optionalNode) const
+{
+  const ExternalSelector sel = parseExternalSelector(selectorToken);
+  foreachvalue (const PoolState& pool, pools_) {
+    if (!pool.subscribed || pool.resourceVersion.isNone()) {
+      continue;
+    }
+    if (optionalNode != nullptr && !nodeSatisfiesPool(optionalNode, pool)) {
+      continue;
+    }
+    if (sel.providerName.isSome() &&
+        pool.info.name() != sel.providerName.get()) {
+      continue;
+    }
+    if (!frameworkMatchesExternalResource(
+            frameworkInfo, pool.info.name(), sel.resourceName)) {
+      continue;
+    }
+    const double avail =
+      computeOfferable(pool)
+        .allocatableTo(role)
+        .get<Value::Scalar>(sel.resourceName)
+        .getOrElse(Value::Scalar())
+        .value();
+    if (avail > 0.0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+
+bool ExternalResourceCoordinator::hasStaticPoolMatchOnNode(
+    const Node* node,
+    const string& selectorToken) const
+{
+  const ExternalSelector sel = parseExternalSelector(selectorToken);
+  bool anyMatchingSubscribedPool = false;
+  foreachvalue (const PoolState& pool, pools_) {
+    if (!pool.subscribed || pool.resourceVersion.isNone()) {
+      continue;
+    }
+    if (sel.providerName.isSome() &&
+        pool.info.name() != sel.providerName.get()) {
+      continue;
+    }
+    if (!pool.providerResources.names().contains(sel.resourceName)) {
+      continue;
+    }
+    anyMatchingSubscribedPool = true;
+    if (nodeSatisfiesPool(node, pool)) {
+      return true;
+    }
+  }
+  return !anyMatchingSubscribedPool;
+}
+
+
 FrameworkInfo ExternalResourceCoordinator::projectNodeOfferFilters(
     const FrameworkInfo& frameworkInfo) const
 {
-  if (frameworkInfo.offer_filters().empty()) {
-    return frameworkInfo;
-  }
-
-  hashset<string> externalNames = knownResourceNames_;
-  foreach (const string& name, frameworkInfo.external_resource_names()) {
-    externalNames.insert(name);
-  }
-
-  if (externalNames.empty()) {
+  const protobuf::framework::Capabilities caps(frameworkInfo.capabilities());
+  if (!caps.externalResources || frameworkInfo.offer_filters().empty()) {
     return frameworkInfo;
   }
 
@@ -336,35 +540,66 @@ FrameworkInfo ExternalResourceCoordinator::projectNodeOfferFilters(
     }
 
     OfferFilters roleOut;
-    OfferFilters::MinAllocatableResources* minOut =
-      roleOut.mutable_min_allocatable_resources();
+    OfferFilters fallbackRoleOut;
+    size_t survivingCount = 0;
+    bool anySurvivingPurelyExternal = false;
 
-    bool anyPurelyExternalDisjunct = false;
     foreach (
         const OfferFilters::ResourceQuantities& rq,
         origFilters.min_allocatable_resources().quantities()) {
-      OfferFilters::ResourceQuantities filteredRq;
+      OfferFilters::ResourceQuantities nodePart;
+      OfferFilters::ResourceQuantities extPart;
       foreach (const auto& qPair, rq.quantities()) {
-        if (!externalNames.contains(qPair.first)) {
-          (*filteredRq.mutable_quantities())[qPair.first] = qPair.second;
+        if (isExternalFilterKey(frameworkInfo, qPair.first)) {
+          (*extPart.mutable_quantities())[qPair.first] = qPair.second;
+        } else {
+          (*nodePart.mutable_quantities())[qPair.first] = qPair.second;
         }
       }
 
-      if (filteredRq.quantities().empty()) {
-        // Disjunct constrained only external resources; any node resource
-        // shape is eligible at the DRF layer.
-        anyPurelyExternalDisjunct = true;
-        break;
+      if (!nodePart.quantities().empty()) {
+        *fallbackRoleOut.mutable_min_allocatable_resources()->add_quantities() =
+          nodePart;
       }
 
-      *minOut->add_quantities() = std::move(filteredRq);
+      if (!extPart.quantities().empty() &&
+          !externalRequirementsSatisfiable(
+              frameworkInfo, role, extPart, nullptr)) {
+        continue;
+      }
+
+      ++survivingCount;
+      if (nodePart.quantities().empty()) {
+        anySurvivingPurelyExternal = true;
+      } else {
+        *roleOut.mutable_min_allocatable_resources()->add_quantities() =
+          std::move(nodePart);
+      }
     }
 
-    if (!anyPurelyExternalDisjunct && !minOut->quantities().empty()) {
-      (*projected.mutable_offer_filters())[role] = std::move(roleOut);
+    if (survivingCount > 0) {
+      if (!anySurvivingPurelyExternal &&
+          !roleOut.min_allocatable_resources().quantities().empty()) {
+        (*projected.mutable_offer_filters())[role] = std::move(roleOut);
+      }
+    } else if (!fallbackRoleOut.min_allocatable_resources()
+                  .quantities()
+                  .empty()) {
+      (*projected.mutable_offer_filters())[role] = std::move(fallbackRoleOut);
     }
   }
 
+  return projected;
+}
+
+
+FrameworkInfo ExternalResourceCoordinator::projectAndRecordNodeOfferFilters(
+    const FrameworkInfo& frameworkInfo)
+{
+  FrameworkInfo projected = projectNodeOfferFilters(frameworkInfo);
+  if (frameworkInfo.has_id()) {
+    lastProjectedInfo_[frameworkInfo.id()] = projected;
+  }
   return projected;
 }
 
@@ -427,22 +662,6 @@ bool ExternalResourceCoordinator::roleExternallySatisfiable(
     return true;
   }
 
-  Resources clusterExtOfferable;
-  foreachvalue (const PoolState& pool, pools_) {
-    if (!pool.subscribed || pool.resourceVersion.isNone()) {
-      continue;
-    }
-    clusterExtOfferable += computeOfferable(pool).allocatableTo(role).filter(
-        [&framework](const Resource& r) {
-          return frameworkMatchesExternalResource(framework.info, r.name());
-        });
-  }
-
-  hashset<string> externalNames = knownResourceNames_;
-  foreach (const string& name, framework.info.external_resource_names()) {
-    externalNames.insert(name);
-  }
-
   if (framework.info.offer_filters().count(role) > 0) {
     const OfferFilters& filters = framework.info.offer_filters().at(role);
     if (filters.has_min_allocatable_resources() &&
@@ -452,7 +671,7 @@ bool ExternalResourceCoordinator::roleExternallySatisfiable(
           filters.min_allocatable_resources().quantities()) {
         OfferFilters::ResourceQuantities extOnlyProto;
         foreach (const auto& qPair, rq.quantities()) {
-          if (externalNames.contains(qPair.first)) {
+          if (isExternalFilterKey(framework.info, qPair.first)) {
             (*extOnlyProto.mutable_quantities())[qPair.first] = qPair.second;
           }
         }
@@ -462,8 +681,8 @@ bool ExternalResourceCoordinator::roleExternallySatisfiable(
           return true;
         }
 
-        const ResourceQuantities requiredExt(extOnlyProto.quantities());
-        if (clusterExtOfferable.contains(requiredExt)) {
+        if (externalRequirementsSatisfiable(
+                framework.info, role, extOnlyProto, nullptr)) {
           return true;
         }
       }
@@ -474,10 +693,8 @@ bool ExternalResourceCoordinator::roleExternallySatisfiable(
 
   if (!framework.info.external_resource_names().empty()) {
     foreach (const string& reqName, framework.info.external_resource_names()) {
-      const Value::Scalar avail =
-        clusterExtOfferable.get<Value::Scalar>(reqName)
-          .getOrElse(Value::Scalar());
-      if (avail.value() <= 0.0) {
+      if (!externalSelectorHasOfferable(
+              framework.info, role, reqName, nullptr)) {
         return false;
       }
     }
@@ -488,7 +705,16 @@ bool ExternalResourceCoordinator::roleExternallySatisfiable(
     return true;
   }
 
-  return !clusterExtOfferable.empty();
+  foreachvalue (const PoolState& pool, pools_) {
+    if (!pool.subscribed || pool.resourceVersion.isNone()) {
+      continue;
+    }
+    if (!computeOfferable(pool).allocatableTo(role).empty()) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 
@@ -508,6 +734,27 @@ void ExternalResourceCoordinator::syncFrameworkRoleGating(
     return;
   }
 
+  const FrameworkInfo projected = projectNodeOfferFilters(framework->info);
+  const bool projectedChanged =
+    !lastProjectedInfo_.contains(framework->id()) ||
+    !typeutils::equivalent(lastProjectedInfo_.at(framework->id()), projected);
+
+  if (projectedChanged) {
+    lastProjectedInfo_[framework->id()] = projected;
+    Try<allocator::OfferConstraintsFilter> filter =
+      allocator::OfferConstraintsFilter::create(
+          controller_->offerConstraintsFilterOptions,
+          scheduler::OfferConstraints(framework->offerConstraints()));
+    if (filter.isSome()) {
+      controller_->allocator->updateFramework(
+          framework->id(),
+          projected,
+          allocator::FrameworkOptions{
+              framework->suppressedRoles,
+              std::move(*filter)});
+    }
+  }
+
   set<string> gated;
   foreach (const string& role, framework->roles) {
     if (!roleExternallySatisfiable(*framework, role)) {
@@ -515,11 +762,13 @@ void ExternalResourceCoordinator::syncFrameworkRoleGating(
     }
   }
 
-  const bool changed = !lastGatedRoles_.contains(framework->id()) ||
-                       lastGatedRoles_.at(framework->id()) != gated;
+  const bool gatingChanged = !lastGatedRoles_.contains(framework->id()) ||
+                             lastGatedRoles_.at(framework->id()) != gated;
   lastGatedRoles_[framework->id()] = gated;
 
-  if (changed || (triggerWakeup && gated.size() < framework->roles.size())) {
+  if (gatingChanged ||
+      ((projectedChanged || triggerWakeup) &&
+       gated.size() < framework->roles.size())) {
     controller_->allocator->setExternalRoleGated(framework->id(), gated);
   }
 }
@@ -546,6 +795,7 @@ void ExternalResourceCoordinator::clearFrameworkState(
     const FrameworkID& frameworkId)
 {
   lastGatedRoles_.erase(frameworkId);
+  lastProjectedInfo_.erase(frameworkId);
 }
 
 
@@ -565,40 +815,24 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
     return;
   }
 
-  auto compatibleExternalForNode = [&](const Node* node) -> Resources {
-    Resources result;
+  auto anyCompatibleOfferableOnNode = [&](const Node* node) -> bool {
     foreachvalue (const PoolState& pool, pools_) {
       if (!pool.subscribed ||
           pool.resourceVersion.isNone() ||
           !nodeSatisfiesPool(node, pool)) {
         continue;
       }
-      result += computeOfferable(pool).allocatableTo(role).filter(
-          [framework](const Resource& r) {
-            return frameworkMatchesExternalResource(framework->info, r.name());
-          });
-    }
-    return result;
-  };
-
-  auto hasStaticPoolMatchOnNode =
-    [&](const Node* node, const string& resName) -> bool {
-    bool anySubscribedWithResName = false;
-    foreachvalue (const PoolState& pool, pools_) {
-      if (!pool.subscribed || pool.resourceVersion.isNone()) {
-        continue;
-      }
-      if (!pool.providerResources.names().contains(resName)) {
-        continue;
-      }
-      anySubscribedWithResName = true;
-      if (nodeSatisfiesPool(node, pool)) {
+      if (!computeOfferable(pool)
+             .allocatableTo(role)
+             .filter([framework, &pool](const Resource& r) {
+               return frameworkMatchesExternalResource(
+                   framework->info, pool.info.name(), r.name());
+             })
+             .empty()) {
         return true;
       }
     }
-    // If no subscribed pool currently advertises `resName`, lack of match is
-    // dynamic (not yet subscribed), not a static node attribute mismatch.
-    return !anySubscribedWithResName;
+    return false;
   };
 
   const bool hasMinFilter =
@@ -610,18 +844,12 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
        .quantities()
        .empty();
 
-  hashset<string> externalNames = knownResourceNames_;
-  foreach (const string& name, framework->info.external_resource_names()) {
-    externalNames.insert(name);
-  }
-
   vector<pair<Node*, Resources>> keptGrants;
   keptGrants.reserve(nodeGrants->size());
 
   foreach (const auto& grant, *nodeGrants) {
     Node* node = grant.first;
     const Resources& nodeOffered = grant.second;
-    const Resources extAvail = compatibleExternalForNode(node);
 
     bool usable = false;
     bool staticAttributeFailure = false;
@@ -633,20 +861,15 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
           .min_allocatable_resources()
           .quantities();
 
-      const Resources combined = nodeOffered + extAvail;
       bool anyNodeCompatibleDisjunctHasStaticPoolPath = false;
 
       foreach (const OfferFilters::ResourceQuantities& rq, quantitiesList) {
-        const ResourceQuantities fullReq(rq.quantities());
-        if (combined.contains(fullReq)) {
-          usable = true;
-          break;
-        }
-
         OfferFilters::ResourceQuantities nodePartProto;
+        OfferFilters::ResourceQuantities extPartProto;
         bool staticPoolOk = true;
         foreach (const auto& qPair, rq.quantities()) {
-          if (externalNames.contains(qPair.first)) {
+          if (isExternalFilterKey(framework->info, qPair.first)) {
+            (*extPartProto.mutable_quantities())[qPair.first] = qPair.second;
             if (!hasStaticPoolMatchOnNode(node, qPair.first)) {
               staticPoolOk = false;
             }
@@ -655,9 +878,24 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
           }
         }
 
-        if (nodeOffered.contains(ResourceQuantities(nodePartProto.quantities())) &&
-            staticPoolOk) {
+        const bool nodeOk =
+          nodePartProto.quantities().empty() ||
+          nodeOffered.contains(ResourceQuantities(nodePartProto.quantities()));
+        if (!nodeOk) {
+          continue;
+        }
+
+        if (staticPoolOk) {
           anyNodeCompatibleDisjunctHasStaticPoolPath = true;
+        }
+
+        const bool extOk =
+          extPartProto.quantities().empty() ||
+          externalRequirementsSatisfiable(
+              framework->info, role, extPartProto, node);
+        if (extOk) {
+          usable = true;
+          break;
         }
       }
 
@@ -668,9 +906,8 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
       usable = true;
       foreach (
           const string& reqName, framework->info.external_resource_names()) {
-        const Value::Scalar s =
-          extAvail.get<Value::Scalar>(reqName).getOrElse(Value::Scalar());
-        if (s.value() <= 0.0) {
+        if (!externalSelectorHasOfferable(
+                framework->info, role, reqName, node)) {
           usable = false;
           if (!hasStaticPoolMatchOnNode(node, reqName)) {
             staticAttributeFailure = true;
@@ -678,7 +915,7 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
         }
       }
     } else if (!pools_.empty() || !knownProviders_.empty()) {
-      usable = !extAvail.empty();
+      usable = anyCompatibleOfferableOnNode(node);
       if (!usable && !pools_.empty()) {
         bool anyPoolCompatible = false;
         foreachvalue (const PoolState& pool, pools_) {
@@ -749,9 +986,9 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
 
     const Resources offerable = computeOfferable(pool);
     const Resources matched = offerable.allocatableTo(role).filter(
-        [framework](const Resource& resource) {
+        [framework, &pool](const Resource& resource) {
           return frameworkMatchesExternalResource(
-              framework->info, resource.name());
+              framework->info, pool.info.name(), resource.name());
         });
 
     if (matched.empty()) {
@@ -771,6 +1008,12 @@ void ExternalResourceCoordinator::coordinateOfferBatch(
         !pool.info.external().required_node_attributes().empty()) {
       extOffer->mutable_attributes()->CopyFrom(
           pool.info.external().required_node_attributes());
+    }
+    if (!pool.info.name().empty()) {
+      Attribute* nameAttr = extOffer->add_attributes();
+      nameAttr->set_name("medios.erp.provider_name");
+      nameAttr->set_type(Value::TEXT);
+      nameAttr->mutable_text()->set_value(pool.info.name());
     }
 
     controller_->offers[extOffer->id()] = extOffer;
@@ -912,8 +1155,15 @@ void ExternalResourceCoordinator::rescindIncompatibleOffers(
       continue;
     }
 
+    const string poolName =
+      (offerProviders_.contains(offer->id()) &&
+       pools_.contains(offerProviders_.at(offer->id())))
+        ? pools_.at(offerProviders_.at(offer->id())).info.name()
+        : string("");
+
     foreach (const Resource& resource, offer->resources()) {
-      if (!frameworkMatchesExternalResource(newInfo, resource.name())) {
+      if (!frameworkMatchesExternalResource(
+              newInfo, poolName, resource.name())) {
         toRescind.push_back(offer->id());
         break;
       }
@@ -1257,39 +1507,12 @@ void ExternalResourceCoordinator::handleMessage(
       Resources unallocatedTotal = update.totalResources;
       unallocatedTotal.unallocate();
 
-      bool discoveredNewResourceName = false;
       foreach (const string& name, unallocatedTotal.names()) {
-        if (!knownResourceNames_.contains(name)) {
-          knownResourceNames_.insert(name);
-          discoveredNewResourceName = true;
-        }
+        knownResourceNames_.insert(name);
       }
 
       pool.providerResources = unallocatedTotal;
       pool.resourceVersion = update.resourceVersion;
-
-      // If a framework registered with `offer_filters` referencing this pool
-      // name before the pool first reported state, re-project its node filters.
-      if (discoveredNewResourceName) {
-        foreachvalue (
-            Framework* framework, controller_->frameworks.registered) {
-          if (framework->capabilities.externalResources &&
-              !framework->info.offer_filters().empty()) {
-            Try<allocator::OfferConstraintsFilter> filter =
-              allocator::OfferConstraintsFilter::create(
-                  controller_->offerConstraintsFilterOptions,
-                  scheduler::OfferConstraints(framework->offerConstraints()));
-            if (filter.isSome()) {
-              controller_->allocator->updateFramework(
-                  framework->id(),
-                  projectNodeOfferFilters(framework->info),
-                  allocator::FrameworkOptions{
-                      framework->suppressedRoles,
-                      std::move(*filter)});
-            }
-          }
-        }
-      }
 
       foreachpair (
           const UUID& opUuid,
@@ -1348,7 +1571,42 @@ void ExternalResourceCoordinator::handleMessage(
           }
         } else {
           // Replayed terminal operation from a prior controller leader (`P6`):
-          // retain the reservation at the provider and acknowledge status.
+          // retain the reservation at the provider, record diagnostic context
+          // in bounded `unverified_external_claims` (`D5-1`), and acknowledge.
+          if (operation.info().type() == Offer::Operation::RESERVE_CONSUMABLE &&
+              operation.latest_status().state() == OPERATION_FINISHED &&
+              !recordedUnverifiedOps_.contains(opUuid)) {
+            recordedUnverifiedOps_.insert(opUuid);
+
+            const auto& resOp = operation.info().reserve_consumable();
+            UnverifiedClaimRecord record;
+            record.providerId = providerId;
+            record.poolName = pool.info.name();
+            Try<id::UUID> parsedUuid = id::UUID::fromBytes(opUuid.value());
+            record.operationUuid = parsedUuid.isSome()
+              ? parsedUuid->toString()
+              : stringify(opUuid);
+            if (operation.has_framework_id()) {
+              record.frameworkId = operation.framework_id();
+            }
+            record.claimId = resOp.claim_id();
+            if (resOp.has_accounting_epoch()) {
+              record.accountingEpoch = resOp.accounting_epoch();
+            }
+            record.resources = Resources(resOp.resources());
+
+            if (unverifiedClaims_.size() >= MAX_UNVERIFIED_EXTERNAL_CLAIMS) {
+              unverifiedClaims_.pop_front();
+            }
+            unverifiedClaims_.push_back(std::move(record));
+
+            LOG(WARNING)
+              << "Retained unverified prior-leader external consumable claim '"
+              << resOp.claim_id() << "' on pool " << providerId << " ("
+              << pool.info.name() << "); exposed under controller /state "
+              << "unverified_external_claims";
+          }
+
           if (statusUuid.isSome() && manager_.get() != nullptr) {
             AcknowledgeOperationStatusMessage ack;
             ack.mutable_status_uuid()->CopyFrom(statusUuid.get());
@@ -1481,7 +1739,7 @@ void ExternalResourceCoordinator::handleMessage(
         foreachvalue (Offer* offer, utils::copy(pool.offers)) {
           controller_->rescindOffer(offer);
         }
-        syncAllFrameworksRoleGating(false);
+        syncAllFrameworksRoleGating(true);
       }
       break;
     }
@@ -1499,7 +1757,7 @@ void ExternalResourceCoordinator::handleMessage(
         pools_.erase(providerId);
       }
       knownProviders_.erase(providerId);
-      syncAllFrameworksRoleGating(false);
+      syncAllFrameworksRoleGating(true);
       break;
     }
   }
@@ -1557,12 +1815,18 @@ void ExternalResourceCoordinator::startPendingLaunch(
 
   const uint64_t launchId = nextLaunchId_++;
 
+  const string& fwVal = framework->id().value();
+  const string& taskVal = task.task_id().value();
+
   PendingLaunch launch;
   launch.launchId = launchId;
   launch.frameworkId = framework->id();
   launch.nodeId = node->id;
   launch.task = task;
-  launch.claimId = framework->id().value() + ":" + task.task_id().value();
+  launch.claimId =
+    stringify(fwVal.size()) + ":" + fwVal + ":" +
+    stringify(taskVal.size()) + ":" + taskVal + ":" +
+    id::UUID::random().toString();
   launch.launchExecutor = launchExecutor;
   launch.executorAddedToNode = executorAddedToNode;
   launch.nodeConsumed = nodeConsumed;
@@ -1572,6 +1836,9 @@ void ExternalResourceCoordinator::startPendingLaunch(
     RequiredPoolSlice slice;
     slice.providerId = providerId;
     slice.resources = slicesByProvider.at(providerId);
+    if (pools_.contains(providerId)) {
+      slice.targetEpoch = pools_.at(providerId).accountingEpoch;
+    }
     launch.consumableSlices.push_back(std::move(slice));
   }
 
@@ -1663,12 +1930,12 @@ void ExternalResourceCoordinator::issueNextConsumableClaim(uint64_t launchId)
     reserve->add_resources()->CopyFrom(r);
   }
   reserve->set_claim_id(launch.claimId);
-  if (pool.accountingEpoch.isSome()) {
-    reserve->set_accounting_epoch(pool.accountingEpoch.get());
+  if (slice.targetEpoch.isSome()) {
+    reserve->set_accounting_epoch(slice.targetEpoch.get());
   }
 
   slice.operationUuid = opUuid;
-  slice.committedEpoch = pool.accountingEpoch;
+  slice.committedEpoch = slice.targetEpoch;
   opToLaunchId_.put(opUuid, launchId);
 
   PendingClaim claim;
@@ -1677,7 +1944,7 @@ void ExternalResourceCoordinator::issueNextConsumableClaim(uint64_t launchId)
   claim.providerId = providerId;
   claim.frameworkId = launch.frameworkId;
   claim.claimId = launch.claimId;
-  claim.accountingEpoch = pool.accountingEpoch;
+  claim.accountingEpoch = slice.targetEpoch;
   claim.resources = slice.resources;
   pool.pendingClaims.put(opUuid, std::move(claim));
 

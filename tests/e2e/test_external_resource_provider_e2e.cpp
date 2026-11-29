@@ -145,6 +145,33 @@ protected:
     return body;
   }
 
+  static int httpPostSettleStatus(
+      int providerPort,
+      const string& pool,
+      const string& claimId,
+      double spent)
+  {
+    const string cmd =
+      "curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST "
+      "http://127.0.0.1:" + std::to_string(providerPort) +
+      "/provider/settle -H 'Content-Type: application/json' -d "
+      "'{\"pool\":\"" + pool + "\",\"claim_id\":\"" + claimId +
+      "\",\"spent\":" + std::to_string(spent) + "}'";
+
+    FILE* pipe = ::popen(cmd.c_str(), "r");
+    if (pipe == nullptr) {
+      return -1;
+    }
+
+    string out;
+    char buf[128];
+    while (::fgets(buf, sizeof(buf), pipe) != nullptr) {
+      out += buf;
+    }
+    ::pclose(pipe);
+    return out.empty() ? -1 : std::stoi(out);
+  }
+
   int runExecuteWithLoopbackEnv(
       int controllerPort,
       const vector<string>& extraArgs,
@@ -211,8 +238,12 @@ TEST_F(ExternalResourceProviderE2ETest, MultiPoolLlmTaskSettlesAndReturnsReusabl
     << "--- provider logs ---\n" << providerLogs
     << "\n--- controller logs ---\n" << controllerLogs;
 
+  const std::filesystem::path claimFile = testRoot() / "captured_claim_id.txt";
+  std::filesystem::remove(claimFile);
+
   const string settleCmd =
-    "curl -sS --fail -X POST http://127.0.0.1:" +
+    "printf '%s' \"$MEDIOS_ERP_CLAIM_ID\" > '" + claimFile.string() +
+    "' && curl -sS --fail -X POST http://127.0.0.1:" +
     std::to_string(providerPort) +
     "/provider/settle -H 'Content-Type: application/json' "
     "-d \"{\\\"pool\\\":\\\"llm-credit-pool\\\",\\\"claim_id\\\":\\\"$MEDIOS_ERP_CLAIM_ID\\\","
@@ -224,7 +255,7 @@ TEST_F(ExternalResourceProviderE2ETest, MultiPoolLlmTaskSettlesAndReturnsReusabl
       {
         "--name=erp-llm-job",
         "--resources=cpus:0.5;mem:64",
-        "--external_resources=llm_slots:1;llm_credits:100",
+        "--external_resources=llm-concurrency-pool/llm_slots:1;llm-credit-pool/llm_credits:100",
         "--command=" + settleCmd
       },
       executeOutput);
@@ -243,6 +274,29 @@ TEST_F(ExternalResourceProviderE2ETest, MultiPoolLlmTaskSettlesAndReturnsReusabl
   EXPECT_EQ(0, exitCode) << diagnostics();
   EXPECT_NE(string::npos, executeOutput.find("TASK_RUNNING")) << diagnostics();
   EXPECT_NE(string::npos, executeOutput.find("TASK_FINISHED")) << diagnostics();
+
+  // Verify D4 idempotent repeat (`200 OK`) vs mismatched re-settle (`409 Conflict`).
+  string capturedClaimId;
+  {
+    FILE* f = ::fopen(claimFile.c_str(), "r");
+    ASSERT_NE(nullptr, f) << diagnostics();
+    char buf[512];
+    if (::fgets(buf, sizeof(buf), f) != nullptr) {
+      capturedClaimId = buf;
+    }
+    ::fclose(f);
+  }
+  ASSERT_FALSE(capturedClaimId.empty()) << diagnostics();
+  EXPECT_EQ(
+      200,
+      httpPostSettleStatus(
+          providerPort, "llm-credit-pool", capturedClaimId, 70.0))
+    << diagnostics();
+  EXPECT_EQ(
+      409,
+      httpPostSettleStatus(
+          providerPort, "llm-credit-pool", capturedClaimId, 10.0))
+    << diagnostics();
 
   const string stateJson = httpGetProvider(providerPort, "/provider/state");
   ASSERT_FALSE(stateJson.empty()) << diagnostics();

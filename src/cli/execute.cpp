@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <queue>
@@ -39,9 +40,11 @@
 #include <stout/hashmap.hpp>
 #include <stout/hashset.hpp>
 #include <stout/none.hpp>
+#include <stout/numify.hpp>
 #include <stout/option.hpp>
 #include <stout/os.hpp>
 #include <stout/stringify.hpp>
+#include <stout/strings.hpp>
 
 #include "common/parse.hpp"
 #include "common/protobuf_utils.hpp"
@@ -210,9 +213,10 @@ public:
     add(&Flags::external_resources,
         "external_resources",
         "Semicolon-separated external pool scalar resources per task\n"
-        "(e.g., `llm_slots:1;llm_credits:100`). Automatically enables\n"
-        "EXTERNAL_RESOURCES and configures offer_filters so the controller\n"
-        "co-offers compatible compute and external pools in one OFFERS event.");
+        "(e.g., `llm_slots:1;llm_credits:100` or `provider_x/credits:50`).\n"
+        "Automatically enables EXTERNAL_RESOURCES and configures\n"
+        "offer_filters so the controller co-offers compatible compute and\n"
+        "external pools in one OFFERS event.");
 
     add(&Flags::task_count,
         "task_count",
@@ -385,6 +389,75 @@ public:
 };
 
 
+struct ExternalResourceSpec
+{
+  string rawSelector;
+  Option<string> providerName;
+  string resourceName;
+  double scalarValue = 0.0;
+};
+
+
+Try<vector<ExternalResourceSpec>> parseExternalResourceSpecs(const string& raw)
+{
+  vector<ExternalResourceSpec> specs;
+  foreach (const string& rawEntry, strings::tokenize(raw, ";")) {
+    const string entry = strings::trim(rawEntry);
+    if (entry.empty()) {
+      continue;
+    }
+
+    const vector<string> kv = strings::split(entry, ":", 2);
+    if (kv.size() != 2) {
+      return Error(
+          "Invalid --external_resources entry '" + entry +
+          "'; expected [<provider_name>/]<resource_name>:<scalar>");
+    }
+
+    const string selector = strings::trim(kv[0]);
+    const string valStr = strings::trim(kv[1]);
+    if (selector.empty()) {
+      return Error("Empty resource selector in '" + entry + "'");
+    }
+
+    Try<double> parsedVal = numify<double>(valStr);
+    if (parsedVal.isError() ||
+        !std::isfinite(parsedVal.get()) ||
+        parsedVal.get() <= 0.0) {
+      return Error(
+          "Invalid positive scalar amount '" + valStr + "' in '" + entry + "'");
+    }
+
+    ExternalResourceSpec spec;
+    spec.rawSelector = selector;
+    spec.scalarValue = parsedVal.get();
+
+    const size_t slash = selector.find('/');
+    if (slash != string::npos) {
+      const string prov = selector.substr(0, slash);
+      const string res = selector.substr(slash + 1);
+      if (prov.empty() || res.empty() || res.find('/') != string::npos) {
+        return Error(
+            "Invalid provider-qualified selector '" + selector +
+            "'; expected <provider_name>/<resource_name>");
+      }
+      spec.providerName = prov;
+      spec.resourceName = res;
+    } else {
+      spec.resourceName = selector;
+    }
+
+    specs.push_back(std::move(spec));
+  }
+
+  if (specs.empty()) {
+    return Error("No resources found in --external_resources '" + raw + "'");
+  }
+
+  return specs;
+}
+
+
 class CommandScheduler : public process::Process<CommandScheduler>
 {
 public:
@@ -397,7 +470,7 @@ public:
       const Option<Credential>& _credential,
       const Option<TaskInfo>& _task,
       const Option<TaskGroupInfo>& _taskGroup,
-      const Option<Resources>& _externalResources,
+      const vector<ExternalResourceSpec>& _externalResources,
       size_t _taskCount,
       const Option<string>& _networks,
       const std::vector<std::pair<std::string, std::string>>& _constraints)
@@ -566,25 +639,39 @@ protected:
 
     // Stateless single-event co-offer pairing (`P2`): inspect only `offers`
     // in this single Event::OFFERS without retaining offers across events.
-    if (externalResources.isSome()) {
+    if (!externalResources.empty()) {
       CHECK_SOME(task);
+
+      auto offerMatchesProviderName = [](const Offer& extOffer,
+                                         const Option<string>& providerName) {
+        if (providerName.isNone()) {
+          return true;
+        }
+        foreach (const medios::v1::Attribute& attr, extOffer.attributes()) {
+          if (attr.name() == "medios.erp.provider_name" &&
+              attr.type() == medios::v1::Value::TEXT &&
+              attr.text().value() == providerName.get()) {
+            return true;
+          }
+        }
+        return false;
+      };
 
       vector<const Offer*> nodeOffers;
       vector<const Offer*> extOffers;
-      Resources remainingExtRaw;
+      hashmap<medios::v1::OfferID, Resources> remainingByExtOffer;
 
       foreach (const Offer& offer, offers) {
         if (offer.has_node_id()) {
           nodeOffers.push_back(&offer);
         } else {
           extOffers.push_back(&offer);
-          remainingExtRaw += Resources(offer.resources());
+          remainingByExtOffer[offer.id()] = Resources(offer.resources());
         }
       }
 
       hashset<medios::v1::OfferID> consumedOfferIds;
       const Resources requiredNode = Resources(task->resources());
-      const Resources requiredExt = externalResources.get();
 
       foreach (const Offer* nodeOffer, nodeOffers) {
         if (submittedTaskCount >= taskCount) {
@@ -604,19 +691,40 @@ protected:
         }
 
         // Carve external slices preserving each Resource's `provider_id` and
-        // `allocation_info`.
+        // `allocation_info`, matching `medios.erp.provider_name` when
+        // `<provider_name>/<resource_name>` was specified.
+        hashmap<medios::v1::OfferID, Resources> stagedExtRemaining =
+          remainingByExtOffer;
+        vector<medios::v1::OfferID> selectedExtOfferIds;
+        hashset<medios::v1::OfferID> selectedExtOfferSet;
         Resources carvedExtAlloc;
         bool extSatisfied = true;
-        foreach (const Resource& reqRes, requiredExt) {
+
+        foreach (const ExternalResourceSpec& reqSpec, externalResources) {
           bool matched = false;
-          foreach (const Resource& cand, remainingExtRaw) {
-            if (cand.name() == reqRes.name() &&
-                cand.type() == medios::v1::Value::SCALAR &&
-                cand.scalar().value() + 1e-9 >= reqRes.scalar().value()) {
-              Resource slice = cand;
-              slice.mutable_scalar()->set_value(reqRes.scalar().value());
-              carvedExtAlloc += slice;
-              matched = true;
+          foreach (const Offer* extOffer, extOffers) {
+            if (consumedOfferIds.contains(extOffer->id()) ||
+                !offerMatchesProviderName(*extOffer, reqSpec.providerName)) {
+              continue;
+            }
+            const Resources& poolRem = stagedExtRemaining.at(extOffer->id());
+            foreach (const Resource& cand, poolRem) {
+              if (cand.name() == reqSpec.resourceName &&
+                  cand.type() == medios::v1::Value::SCALAR &&
+                  cand.scalar().value() + 1e-9 >= reqSpec.scalarValue) {
+                Resource slice = cand;
+                slice.mutable_scalar()->set_value(reqSpec.scalarValue);
+                carvedExtAlloc += slice;
+                stagedExtRemaining[extOffer->id()] -= slice;
+                if (!selectedExtOfferSet.contains(extOffer->id())) {
+                  selectedExtOfferSet.insert(extOffer->id());
+                  selectedExtOfferIds.push_back(extOffer->id());
+                }
+                matched = true;
+                break;
+              }
+            }
+            if (matched) {
               break;
             }
           }
@@ -627,7 +735,7 @@ protected:
         }
 
         if (!extSatisfied) {
-          break;
+          continue;
         }
 
         Resources carvedNodeAlloc = carvedNodeUnalloc.get();
@@ -635,7 +743,7 @@ protected:
           carvedNodeAlloc.allocate(nodeOffer->allocation_info().role());
         }
 
-        remainingExtRaw -= carvedExtAlloc;
+        remainingByExtOffer = std::move(stagedExtRemaining);
 
         const size_t idx = ++submittedTaskCount;
         TaskInfo launchTask = task.get();
@@ -658,12 +766,9 @@ protected:
         accept->add_offer_ids()->CopyFrom(nodeOffer->id());
         consumedOfferIds.insert(nodeOffer->id());
 
-        // Attach external offers needed by this accept (any not yet consumed).
-        foreach (const Offer* extOffer, extOffers) {
-          if (!consumedOfferIds.contains(extOffer->id())) {
-            accept->add_offer_ids()->CopyFrom(extOffer->id());
-            consumedOfferIds.insert(extOffer->id());
-          }
+        foreach (const medios::v1::OfferID& extId, selectedExtOfferIds) {
+          accept->add_offer_ids()->CopyFrom(extId);
+          consumedOfferIds.insert(extId);
         }
 
         Offer::Operation* operation = accept->add_operations();
@@ -675,11 +780,6 @@ protected:
 
         cout << "Submitted task '" << launchTask.name() << "' to node '"
              << nodeOffer->node_id() << "'" << endl;
-
-        // Remaining external offers in this event were consumed by the ACCEPT
-        // above; any leftover external capacity will be re-offered cleanly on
-        // the next allocation cycle.
-        break;
       }
 
       vector<medios::v1::OfferID> toDecline;
@@ -1002,7 +1102,7 @@ private:
   const Option<Credential> credential;
   const Option<TaskInfo> task;
   const Option<TaskGroupInfo> taskGroup;
-  const Option<Resources> externalResources;
+  const vector<ExternalResourceSpec> externalResources;
   const size_t taskCount;
   const Option<string> networks;
   const std::vector<std::pair<std::string, std::string>> constraints;
@@ -1212,7 +1312,7 @@ int main(int argc, char** argv)
     EXIT(EXIT_FAILURE) << "--task_count must be at least 1";
   }
 
-  Option<Resources> parsedExternalResources = None();
+  vector<ExternalResourceSpec> parsedExternalResources;
   if (flags.external_resources.isSome() &&
       !strings::trim(flags.external_resources.get()).empty()) {
     if (flags.task_group.isSome()) {
@@ -1220,20 +1320,14 @@ int main(int argc, char** argv)
         << "--external_resources cannot be combined with --task_group";
     }
 
-    Try<Resources> extRes = Resources::parse(flags.external_resources.get());
-    if (extRes.isError()) {
+    Try<vector<ExternalResourceSpec>> extSpecs =
+      parseExternalResourceSpecs(flags.external_resources.get());
+    if (extSpecs.isError()) {
       EXIT(EXIT_FAILURE)
         << "Failed to parse --external_resources '"
-        << flags.external_resources.get() << "': " << extRes.error();
+        << flags.external_resources.get() << "': " << extSpecs.error();
     }
-    foreach (const Resource& r, extRes.get()) {
-      if (r.type() != medios::v1::Value::SCALAR) {
-        EXIT(EXIT_FAILURE)
-          << "--external_resources only supports SCALAR resources; got '"
-          << r.name() << "'";
-      }
-    }
-    parsedExternalResources = extRes.get();
+    parsedExternalResources = std::move(extSpecs.get());
     frameworkCapabilities.push_back(
         FrameworkInfo::Capability::EXTERNAL_RESOURCES);
     frameworkCapabilities.push_back(
@@ -1263,7 +1357,7 @@ int main(int argc, char** argv)
   FrameworkInfo frameworkInfo;
   frameworkInfo.set_user(user.get());
   frameworkInfo.set_name("medios-execute instance");
-  if (parsedExternalResources.isSome()) {
+  if (!parsedExternalResources.empty()) {
     frameworkInfo.add_roles(flags.role);
   } else {
     frameworkInfo.set_role(flags.role);
@@ -1413,7 +1507,7 @@ int main(int argc, char** argv)
     }
   }
 
-  if (parsedExternalResources.isSome()) {
+  if (!parsedExternalResources.empty()) {
     CHECK_SOME(taskInfo);
     medios::v1::OfferFilters roleFilters;
     medios::v1::OfferFilters::ResourceQuantities* rq =
@@ -1424,9 +1518,17 @@ int main(int argc, char** argv)
         (*rq->mutable_quantities())[r.name()] = r.scalar();
       }
     }
-    foreach (const Resource& r, parsedExternalResources.get()) {
-      frameworkInfo.add_external_resource_names(r.name());
-      (*rq->mutable_quantities())[r.name()] = r.scalar();
+    hashset<string> addedSelectors;
+    foreach (const ExternalResourceSpec& spec, parsedExternalResources) {
+      if (!addedSelectors.contains(spec.rawSelector)) {
+        addedSelectors.insert(spec.rawSelector);
+        frameworkInfo.add_external_resource_names(spec.rawSelector);
+      }
+      const double prev = rq->quantities().count(spec.rawSelector) > 0
+        ? rq->quantities().at(spec.rawSelector).value()
+        : 0.0;
+      (*rq->mutable_quantities())[spec.rawSelector].set_value(
+          prev + spec.scalarValue);
     }
     (*frameworkInfo.mutable_offer_filters())[flags.role] = roleFilters;
   }
