@@ -40,6 +40,10 @@
       "description": "Typed scheduler calls accepted by POST /api/v1/scheduler."
     },
     {
+      "name": "Resource Provider API",
+      "description": "Typed external resource provider calls accepted by POST /api/v1/resource_provider."
+    },
+    {
       "name": "Controller legacy routes",
       "description": "Path-style controller routes retained for compatibility."
     },
@@ -241,6 +245,69 @@
             "$ref": "#/components/responses/Error"
           },
           "406": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/api/v1/resource_provider": {
+      "post": {
+        "tags": ["Resource Provider API"],
+        "operationId": "postControllerResourceProviderV1",
+        "summary": "Submit an external resource provider API call",
+        "description": "Submits a typed external resource provider Call (ResourceProviderInfo.external required). SUBSCRIBE returns a RecordIO-framed event stream including controller_id fencing metadata, and all non-SUBSCRIBE calls require the Medios-Stream-Id header.",
+        "x-medios-source-path": "src/controller/external_resource_provider.cpp",
+        "x-medios-authentication-realm": "readwrite",
+        "x-medios-typed-rpc": true,
+        "x-medios-proto": "include/medios/v1/resource_provider/resource_provider.proto",
+        "security": [
+          {
+            "basicAuth": []
+          }
+        ],
+        "x-medios-call-types": [
+          "SUBSCRIBE",
+          "UPDATE_OPERATION_STATUS",
+          "UPDATE_STATE"
+        ],
+        "x-medios-event-types": [
+          "SUBSCRIBED",
+          "APPLY_OPERATION",
+          "ACKNOWLEDGE_OPERATION_STATUS",
+          "RECONCILE_OPERATIONS",
+          "TEARDOWN"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/MediosStreamId"
+          }
+        ],
+        "requestBody": {
+          "$ref": "#/components/requestBodies/ResourceProviderCall"
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ResourceProviderStream"
+          },
+          "202": {
+            "$ref": "#/components/responses/Accepted"
+          },
+          "307": {
+            "description": "Redirect to the leading controller."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "406": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -464,7 +531,7 @@
           "type": "string",
           "maxLength": 128
         },
-        "description": "Required on non-SUBSCRIBE scheduler calls. Must be omitted on SUBSCRIBE."
+        "description": "Required on non-SUBSCRIBE scheduler and resource provider calls. Must be omitted on SUBSCRIBE."
       },
       "EndpointName": {
         "name": "endpointName",
@@ -622,6 +689,22 @@
             }
           }
         }
+      },
+      "ResourceProviderCall": {
+        "required": true,
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ResourceProviderCall"
+            }
+          },
+          "application/x-protobuf": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            }
+          }
+        }
       }
     },
     "responses": {
@@ -658,6 +741,32 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/SchedulerEvent"
+            },
+            "x-medios-recordio": true
+          },
+          "application/x-protobuf": {
+            "schema": {
+              "type": "string",
+              "format": "binary"
+            },
+            "x-medios-recordio": true
+          }
+        }
+      },
+      "ResourceProviderStream": {
+        "description": "RecordIO-framed external resource provider event stream.",
+        "headers": {
+          "Medios-Stream-Id": {
+            "schema": {
+              "type": "string",
+              "maxLength": 128
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ResourceProviderEvent"
             },
             "x-medios-recordio": true
           },
@@ -2047,6 +2156,29 @@
               }
             },
             "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "ResourceProviderCall": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["SUBSCRIBE", "UPDATE_OPERATION_STATUS", "UPDATE_STATE"]
+          }
+        },
+        "additionalProperties": true,
+        "description": "Placeholder schema for medios.v1.resource_provider.Call on the controller endpoint. Detailed generated schemas will replace it in a later phase."
+      },
+      "ResourceProviderEvent": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["SUBSCRIBED", "APPLY_OPERATION", "ACKNOWLEDGE_OPERATION_STATUS", "RECONCILE_OPERATIONS", "TEARDOWN"]
           }
         },
         "additionalProperties": true

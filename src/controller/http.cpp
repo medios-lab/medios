@@ -179,6 +179,22 @@ string Controller::Http::API_HELP()
 }
 
 
+string Controller::Http::RESOURCE_PROVIDER_HELP()
+{
+  return HELP(
+    TLDR(
+        "Endpoint for cluster-scoped external resource provider API calls."),
+    DESCRIPTION(
+        "Accepts typed medios.v1.resource_provider.Call messages encoded as",
+        "application/x-protobuf or application/json.",
+        "",
+        "SUBSCRIBE opens a RecordIO-framed event stream and requires",
+        "ResourceProviderInfo.external to be populated. All subsequent",
+        "calls require the Medios-Stream-Id header."),
+    AUTHENTICATION(true));
+}
+
+
 Future<Response> Controller::Http::api(
     const Request& request,
     const Option<Principal>& principal) const

@@ -918,7 +918,7 @@ void Controller::initialize()
         });
   route("/api/v1/resource_provider",
         READWRITE_HTTP_AUTHENTICATION_REALM,
-        None(),
+        Http::RESOURCE_PROVIDER_HELP(),
         [this](const process::http::Request& request,
                const Option<Principal>& principal) {
           logRequest(request);

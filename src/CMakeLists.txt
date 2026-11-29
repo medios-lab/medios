@@ -371,6 +371,13 @@ add_subdirectory(modules/gpu)
 add_executable(medios-execute cli/execute.cpp)
 target_link_libraries(medios-execute PRIVATE medios medios_compile_flags)
 
+add_executable(medios-external-provider
+  resource_provider/external_provider_main.cpp
+)
+target_link_libraries(medios-external-provider
+  PRIVATE medios medios_compile_flags
+)
+
 # Starts an in-process cluster (controller + allocator + node) for testing.
 # Execution is real only up to the containerizer; pair with --resources to
 # advertise hardware the host does not have. See docs/Simulation.md (Sim B).

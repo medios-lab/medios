@@ -1623,6 +1623,7 @@ private:
 
     static std::string API_HELP();
     static std::string SCHEDULER_HELP();
+    static std::string RESOURCE_PROVIDER_HELP();
     static std::string FLAGS_HELP();
     static std::string FRAMEWORKS_HELP();
     static std::string HEALTH_HELP();

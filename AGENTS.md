@@ -201,6 +201,82 @@ To launch a task you carve out a subset and put it in the `TaskInfo.resources` f
 
 GPU offers come from the Nvidia GPU isolator per DR-027. Tasks request `gpus` as a scalar resource just like `cpus`.
 
+## Cluster-scoped external resources (hold-and-pair)
+
+Cluster-wide resources that do not live on a single machine — such as concurrent licence pools (`REUSABLE`) or API/suggestion budgets (`CONSUMABLE`) — are brokered directly by the controller over `POST /api/v1/resource_provider` (see `medios-external-provider` and [FAC3-0026](docs/design/principles/FAC3-0026-offered-accepted-consumed.md)).
+
+Pure-compute schedulers never see external offers. To consume an external pool:
+
+1. **Opt in on `SUBSCRIBE`:** include `{"type": "EXTERNAL_RESOURCES"}` in `framework_info.capabilities` and list the pool names you want in `framework_info.external_resource_names` (e.g. `["api_credits"]`).
+2. **Distinguish node offers from external offers:** node compute offers carry `offer["node_id"]`; cluster-scoped external offers omit `node_id` and `hostname`, and carry `provider_id` on each external `Resource`.
+3. **Hold briefly, pair, and submit a joint `ACCEPT`:** buffer the latest external offer alongside eligible node offers (removing any offer ID delivered in a `RESCIND` event), then submit one `ACCEPT` listing **both** `offer_ids` (`[ext_offer["id"], node_offer["id"]]`) with `TaskInfo.node_id` set to `node_offer["node_id"]` and `TaskInfo.resources` combining the node slice plus the external slice (preserving `provider_id` verbatim). Set `"filters": {"refuse_seconds": 0}` so unused pool and node capacity is immediately re-offered.
+4. **Retry on `TASK_DROPPED` (`REASON_INVALID_OFFERS`):** external offers have a bounded lease (default 5 seconds or `--offer_timeout`). If an offer expires in flight while `ACCEPT` crosses HTTP, re-queue the job and send `REVIVE`.
+
+Minimal hold-and-pair Python scheduler pattern:
+
+```python
+held_node_offers = {}   # offer_id -> offer (has "node_id")
+held_ext_offers = {}    # offer_id -> offer (no "node_id")
+
+def scalar_value(offer, name):
+    return next(
+        (r["scalar"]["value"] for r in offer.get("resources", []) if r["name"] == name),
+        0.0,
+    )
+
+def try_pair_and_launch(job):
+    node_offer = next(
+        (o for o in held_node_offers.values()
+         if scalar_value(o, "cpus") >= job["cpus"] and scalar_value(o, "mem") >= job["mem"]),
+        None,
+    )
+    ext_offer = next(
+        (o for o in held_ext_offers.values()
+         if scalar_value(o, "api_credits") >= job["credits"]),
+        None,
+    )
+    if not node_offer or not ext_offer:
+        return False
+
+    del held_node_offers[node_offer["id"]["value"]]
+    del held_ext_offers[ext_offer["id"]["value"]]
+
+    ext_res = next(r for r in ext_offer["resources"] if r["name"] == "api_credits")
+    task = {
+        "name": job["name"],
+        "task_id": {"value": job["task_id"]},
+        "principal": f"run:{job['task_id']}",
+        "node_id": node_offer["node_id"],
+        "resources": [
+            {"name": "cpus", "type": "SCALAR", "scalar": {"value": job["cpus"]}},
+            {"name": "mem", "type": "SCALAR", "scalar": {"value": job["mem"]}},
+            {
+                "name": "api_credits",
+                "type": "SCALAR",
+                "provider_id": ext_res["provider_id"],
+                "scalar": {"value": job["credits"]},
+            },
+        ],
+        "command": {"shell": True, "value": job["cmd"]},
+    }
+    requests.post(
+        f"{CONTROLLER}/api/v1/scheduler",
+        json={
+            "type": "ACCEPT",
+            "framework_id": {"value": framework_id},
+            "accept": {
+                "offer_ids": [ext_offer["id"], node_offer["id"]],
+                "operations": [{"type": "LAUNCH", "launch": {"task_infos": [task]}}],
+                "filters": {"refuse_seconds": 0},
+            },
+        },
+        headers={"Medios-Stream-Id": medios_stream_id},
+    )
+    return True
+```
+
+For CLI testing without writing a custom scheduler, `medios-execute` implements this hold-and-pair loop natively via `--external_resources="api_credits:20"` and `--task_count=N`.
+
 ## Idempotency, retries, and failures
 
 - **Task IDs are caller-assigned.** Use UUIDs or content-addressable IDs. Two identical tasks need different IDs.

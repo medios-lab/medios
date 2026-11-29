@@ -170,6 +170,14 @@ Every `TaskInfo` in a `LAUNCH` or `LAUNCH_GROUP` carries `principal`, the princi
 
 A `TaskInfo` may also carry `progress_policy` (how the executor reads the task's progress line and when a stalled task is killed) and `observers` (commands the executor runs beside the task whose output becomes the task's progress message). Both are validated at submit, recorded on the task, and described in [task-observers.md](task-observers.md).
 
+#### Joint `ACCEPT` with cluster-scoped external offers
+Frameworks subscribed with `FrameworkInfo.Capability.EXTERNAL_RESOURCES` (and optional `FrameworkInfo.external_resource_names`) receive cluster-scoped external offers that omit `node_id` and `hostname`. To launch a workload consuming both node compute and an external resource pool:
+
+1. Include at least one external `OfferID` and one node `OfferID` (all node `OfferID`s in the call must belong to the same `node_id`) in `accept.offer_ids`.
+2. Set `TaskInfo.node_id` to the compute offer's `node_id`, and include both the node resources and the external `Resource` slice (preserving its `provider_id`) in `TaskInfo.resources`.
+3. For `CONSUMABLE` external providers, v1 restricts each joint `ACCEPT` to a single task (`LAUNCH` with 1 `TaskInfo`, or `LAUNCH_GROUP` with 1 task) and holds the node compute resources until the provider commits `RESERVE_CONSUMABLE`. If the reservation is rejected, the controller fails closed with `TASK_DROPPED` without launching on the node and recovers the held node compute.
+4. Frameworks may also submit a standalone external-only `ACCEPT` containing only external `OfferID`s and a `RESERVE_CONSUMABLE` operation (with `id` set to receive `UPDATE_OPERATION_STATUS` feedback).
+
 For more information on running workloads using this call, see the [introduction to the `LAUNCH_GROUP` and `LAUNCH` operations](running-workloads.md).
 
 ```
@@ -369,7 +377,7 @@ HTTP/1.1 202 Accepted
 ```
 
 ### ACKNOWLEDGE_OPERATION_STATUS
-Sent by the scheduler to acknowledge an operation status update. Schedulers are responsible for explicitly acknowledging the receipt of status updates that have `status.uuid` set. These status updates are retried until they are acknowledged by the scheduler. The scheduler must not acknowledge status updates that do not have `status.uuid` set, as they are not retried. The `uuid` field contains raw bytes encoded in Base64.
+Sent by the scheduler to acknowledge an operation status update. Schedulers are responsible for explicitly acknowledging the receipt of status updates that have `status.uuid` set. These status updates are retried until they are acknowledged by the scheduler. The scheduler must not acknowledge status updates that do not have `status.uuid` set, as they are not retried. The `uuid` field contains raw bytes encoded in Base64. For operations targeting a cluster-scoped external resource provider (which has no associated node), omit `node_id` and specify only `resource_provider_id`, `uuid`, and `operation_id`.
 
 ```
 ACKNOWLEDGE_OPERATION_STATUS Request (JSON):
@@ -686,7 +694,7 @@ The first event sent by the controller when the scheduler sends a `SUBSCRIBE` re
 
 
 ### OFFERS
-Sent by the controller whenever there are new resources that can be offered to the framework. Each offer corresponds to a set of resources on a node and is allocated to one of roles the framework is subscribed to. Until the scheduler 'Accept's or 'Decline's an offer the resources are considered allocated to the scheduler, unless the offer is otherwise rescinded, e.g., due to a lost node or `--offer_timeout`.
+Sent by the controller whenever there are new resources that can be offered to the framework. Node compute offers correspond to a set of resources on a node (`node_id` and `hostname` populated). When a framework opts in via `FrameworkInfo.Capability.EXTERNAL_RESOURCES`, the controller also sends separate cluster-scoped external offers whose `node_id` and `hostname` fields are omitted and whose `attributes` carry any `required_node_attributes` declared by the external provider. Until the scheduler `ACCEPT`s or `DECLINE`s an offer, the resources are considered allocated to the scheduler, unless the offer is rescinded (e.g., due to a lost node, an accounting-epoch rollover, or `--offer_timeout`).
 
 ```
 OFFERS Event (JSON)

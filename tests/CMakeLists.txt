@@ -710,6 +710,39 @@ if(MEDIOS_ENABLE_SSL)
   )
 endif()
 
+# --- E2E: Standalone External Resource Provider + multi-node pairing (#53, #57) ---
+add_executable(test_external_resource_provider_e2e
+  e2e/test_external_resource_provider_e2e.cpp
+  e2e/cluster_harness.cpp
+)
+add_dependencies(test_external_resource_provider_e2e
+  medios-controller
+  medios-node
+  medios-execute
+  medios-executor
+  medios-external-provider
+)
+target_include_directories(test_external_resource_provider_e2e
+  PRIVATE ${CMAKE_BINARY_DIR}/include
+)
+target_compile_definitions(test_external_resource_provider_e2e
+  PRIVATE
+    MEDIOS_CONTROLLER_BINARY="$<TARGET_FILE:medios-controller>"
+    MEDIOS_NODE_BINARY="$<TARGET_FILE:medios-node>"
+    MEDIOS_EXECUTE_BINARY="$<TARGET_FILE:medios-execute>"
+    MEDIOS_EXTERNAL_PROVIDER_BINARY="$<TARGET_FILE:medios-external-provider>"
+)
+target_link_libraries(test_external_resource_provider_e2e
+  PRIVATE GTest::gtest_main
+)
+set_target_properties(test_external_resource_provider_e2e PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/e2e
+)
+gtest_discover_tests(test_external_resource_provider_e2e
+  DISCOVERY_TIMEOUT 10
+  PROPERTIES TIMEOUT 120
+)
+
 # --- DR-030 R1-R4: docker_shell end-to-end ---
 # Auto-skipped on hosts without a reachable Docker daemon
 # (SetUp() probes `docker info` and calls GTEST_SKIP() if unavailable).

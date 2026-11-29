@@ -205,6 +205,10 @@ file(READ "${CMAKE_SOURCE_DIR}/api/openapi/controller.openapi.json"
      MEDIOS_CONTROLLER_OPENAPI_JSON)
 file(READ "${CMAKE_SOURCE_DIR}/api/openapi/node.openapi.json"
      MEDIOS_NODE_OPENAPI_JSON)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/api/openapi/controller.openapi.json"
+  "${CMAKE_SOURCE_DIR}/api/openapi/node.openapi.json"
+)
 configure_file(
   ${CMAKE_SOURCE_DIR}/cmake/openapi_embedded.hpp.in
   ${CMAKE_BINARY_DIR}/src/common/openapi_embedded.hpp
@@ -295,6 +299,7 @@ install(CODE [[
     "src/controller/medios-controller"
     "src/node/medios-node"
     "src/medios-execute"
+    "src/medios-external-provider"
     "src/medios-fetcher"
     "src/medios-executor"
     "src/medios-default-executor"
