@@ -680,6 +680,32 @@ gtest_discover_tests(test_hello_world
   PROPERTIES TIMEOUT 120
 )
 
+# --- E2E: external resource providers (#57) ---
+add_executable(test_external_resource_provider_e2e
+  e2e/test_external_resource_provider_e2e.cpp
+  e2e/cluster_harness.cpp
+)
+add_dependencies(test_external_resource_provider_e2e
+  medios-controller medios-node medios-execute medios-external-provider medios-executor)
+target_include_directories(test_external_resource_provider_e2e
+  PRIVATE ${CMAKE_BINARY_DIR}/include
+)
+target_compile_definitions(test_external_resource_provider_e2e
+  PRIVATE
+    MEDIOS_CONTROLLER_BINARY="$<TARGET_FILE:medios-controller>"
+    MEDIOS_NODE_BINARY="$<TARGET_FILE:medios-node>"
+    MEDIOS_EXECUTE_BINARY="$<TARGET_FILE:medios-execute>"
+    MEDIOS_EXTERNAL_PROVIDER_BINARY="$<TARGET_FILE:medios-external-provider>"
+)
+target_link_libraries(test_external_resource_provider_e2e PRIVATE GTest::gtest_main)
+set_target_properties(test_external_resource_provider_e2e PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/e2e
+)
+gtest_discover_tests(test_external_resource_provider_e2e
+  DISCOVERY_TIMEOUT 10
+  PROPERTIES TIMEOUT 120
+)
+
 # --- Mutual TLS end-to-end (#57, #389) ---
 # Only in an SSL build: it links libprocess for the certificate helpers
 # and the daemons it spawns need USE_SSL_SOCKET to read LIBPROCESS_SSL_*.
@@ -1247,3 +1273,16 @@ target_include_directories(test_ports_resource
 gtest_discover_tests(test_ports_resource
   DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
   PROPERTIES TIMEOUT 300 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")
+
+# --- External resource providers v2 simulation (#55, #56) ---
+add_executable(test_external_resource_provider_sim
+  external_resource_provider_sim_tests.cpp
+  main.cpp
+)
+target_link_libraries(test_external_resource_provider_sim
+  PRIVATE medios-test-helpers-impl GTest::gmock GTest::gtest)
+target_include_directories(test_external_resource_provider_sim
+  PRIVATE ${CMAKE_BINARY_DIR}/include)
+gtest_discover_tests(test_external_resource_provider_sim
+  DISCOVERY_TIMEOUT 60 DISCOVERY_MODE PRE_TEST
+  PROPERTIES TIMEOUT 600 ENVIRONMENT "LIBPROCESS_IP=127.0.0.1")

@@ -907,10 +907,10 @@ Option<Error> validate(
         return uuid.error();
       }
 
-      // TODO(gkleiman): Revisit this once we introduce support for external
-      // resource providers.
-      if (!acknowledge.has_node_id()) {
-        return Error("Expecting 'node_id' to be present");
+      if (!acknowledge.has_node_id() &&
+          !acknowledge.has_resource_provider_id()) {
+        return Error(
+            "Expecting 'node_id' or 'resource_provider_id' to be present");
       }
 
       return None();
@@ -1492,7 +1492,10 @@ Option<Error> validateUniqueTaskID(const TaskInfo& task, Framework* framework)
 {
   const TaskID& taskId = task.task_id();
 
-  if (framework->tasks.contains(taskId)) {
+  if (framework->tasks.contains(taskId) ||
+      (framework->controller != nullptr &&
+       framework->controller->hasPendingExternalTask(
+           framework->id(), taskId))) {
     return Error("Task has duplicate ID: " + taskId.value());
   }
 
@@ -2949,8 +2952,79 @@ Option<Error> validateAllocationRole(
 }
 
 
-// Validates that all offers belong to the same valid node.
+// Validates that all node-scoped offers belong to a single connected node,
+// at least one node-scoped compute offer is present, and any external offers
+// belong to subscribed pools compatible with the target node.
 Option<Error> validateNode(
+    const RepeatedPtrField<OfferID>& offerIds,
+    Controller* controller,
+    Framework* framework)
+{
+  Node* targetNode = nullptr;
+  vector<const Offer*> externalOffers;
+
+  foreach (const OfferID& offerId, offerIds) {
+    Offer* offer = getOffer(controller, offerId);
+    if (offer == nullptr) {
+      return Error("Offer " + stringify(offerId) + " is no longer valid");
+    }
+
+    if (!offer->has_node_id()) {
+      if (!framework->capabilities.externalResources) {
+        return Error(
+            "External offer " + stringify(offerId) +
+            " requires EXTERNAL_RESOURCES framework capability");
+      }
+
+      Option<Error> extError = controller->validateExternalOffer(offer);
+      if (extError.isSome()) {
+        return extError;
+      }
+
+      externalOffers.push_back(offer);
+      continue;
+    }
+
+    Node* node = getNode(controller, offer->node_id());
+
+    // This is not possible because the offer should've been removed.
+    CHECK(node != nullptr)
+      << "Offer " << offerId
+      << " outlived node " << offer->node_id();
+
+    // This is not possible because the offer should've been removed.
+    CHECK(node->connected)
+      << "Offer " << offerId
+      << " outlived disconnected node " << *node;
+
+    if (targetNode == nullptr) {
+      targetNode = node;
+    } else if (node->id != targetNode->id) {
+      return Error(
+          "Aggregated offers must belong to one single node. Offer " +
+          stringify(offerId) + " uses node " +
+          stringify(node->id) + " and node " +
+          stringify(targetNode->id));
+    }
+  }
+
+  if (targetNode == nullptr) {
+    return Error("ACCEPT requires at least one node-scoped compute offer");
+  }
+
+  foreach (const Offer* extOffer, externalOffers) {
+    Option<Error> eligError =
+      controller->validateExternalOfferNodeEligibility(extOffer, targetNode);
+    if (eligError.isSome()) {
+      return eligError;
+    }
+  }
+
+  return None();
+}
+
+
+Option<Error> validateInverseOfferNode(
     const RepeatedPtrField<OfferID>& offerIds,
     Controller* controller)
 {
@@ -2964,18 +3038,15 @@ Option<Error> validateNode(
 
     Node* node = getNode(controller, offerNodeId.get());
 
-    // This is not possible because the offer should've been removed.
     CHECK(node != nullptr)
       << "Offer " << offerId
       << " outlived node " << offerNodeId.get();
 
-    // This is not possible because the offer should've been removed.
     CHECK(node->connected)
       << "Offer " << offerId
       << " outlived disconnected node " << *node;
 
     if (nodeId.isNone()) {
-      // Set node id and use as base case for validation.
       nodeId = node->id;
     }
 
@@ -3005,7 +3076,7 @@ Option<Error> validate(
     lambda::bind(validateOfferIds, offerIds, controller),
     lambda::bind(validateFramework, offerIds, controller, framework),
     lambda::bind(validateAllocationRole, offerIds, controller),
-    lambda::bind(validateNode, offerIds, controller)
+    lambda::bind(validateNode, offerIds, controller, framework)
   };
 
   foreach (const lambda::function<Option<Error>()>& validator, validators) {
@@ -3031,7 +3102,7 @@ Option<Error> validateInverseOffers(
     lambda::bind(validateUniqueOfferID, offerIds),
     lambda::bind(validateInverseOfferIds, offerIds, controller),
     lambda::bind(validateFramework, offerIds, controller, framework),
-    lambda::bind(validateNode, offerIds, controller)
+    lambda::bind(validateInverseOfferNode, offerIds, controller)
   };
 
   foreach (const lambda::function<Option<Error>()>& validator, validators) {

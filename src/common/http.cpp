@@ -823,7 +823,9 @@ void json(JSON::ObjectWriter* writer, const Offer& offer)
   writer->field("id", offer.id().value());
   writer->field("framework_id", offer.framework_id().value());
   writer->field("allocation_info", JSON::Protobuf(offer.allocation_info()));
-  writer->field("node_id", offer.node_id().value());
+  if (offer.has_node_id()) {
+    writer->field("node_id", offer.node_id().value());
+  }
   writer->field("resources", offer.resources());
 }
 

@@ -45,6 +45,19 @@ inline bool operator==(
     return false;
   }
 
+  if (left.has_external_lifecycle() != right.has_external_lifecycle()) {
+    return false;
+  }
+
+  if (left.has_external_lifecycle() &&
+      left.external_lifecycle() != right.external_lifecycle()) {
+    return false;
+  }
+
+  if (left.requires_node_publish() != right.requires_node_publish()) {
+    return false;
+  }
+
   return true;
 }
 

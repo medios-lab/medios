@@ -14,8 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdlib>
 #include <iostream>
 #include <queue>
+#include <set>
 #include <vector>
 
 #include <medios/type_utils.hpp>
@@ -35,6 +37,7 @@
 #include <stout/flags.hpp>
 #include <stout/foreach.hpp>
 #include <stout/hashmap.hpp>
+#include <stout/hashset.hpp>
 #include <stout/none.hpp>
 #include <stout/option.hpp>
 #include <stout/os.hpp>
@@ -204,6 +207,23 @@ public:
         "Resources for the command.",
         "cpus:1;mem:128");
 
+    add(&Flags::external_resources,
+        "external_resources",
+        "Semicolon-separated external pool scalar resources per task\n"
+        "(e.g., `llm_slots:1;llm_credits:100`). Automatically enables\n"
+        "EXTERNAL_RESOURCES and configures offer_filters so the controller\n"
+        "co-offers compatible compute and external pools in one OFFERS event.");
+
+    add(&Flags::task_count,
+        "task_count",
+        "Number of task instances to launch and wait for completion.",
+        1u);
+
+    add(&Flags::offer_wait_timeout,
+        "offer_wait_timeout",
+        "Optional timeout before exiting non-zero if all tasks have not\n"
+        "been launched (e.g., `10secs`).");
+
     add(&Flags::checkpoint,
         "checkpoint",
         "Enable checkpointing for the framework.",
@@ -342,6 +362,9 @@ public:
   Option<string> command;
   Option<hashmap<string, string>> environment;
   string resources;
+  Option<string> external_resources;
+  size_t task_count;
+  Option<Duration> offer_wait_timeout;
   bool checkpoint;
   Option<std::set<string>> framework_capabilities;
   Option<JSON::Array> volumes;
@@ -370,9 +393,12 @@ public:
       const string& _controller,
       medios::ContentType _contentType,
       const Option<Duration>& _killAfter,
+      const Option<Duration>& _offerWaitTimeout,
       const Option<Credential>& _credential,
       const Option<TaskInfo>& _task,
       const Option<TaskGroupInfo>& _taskGroup,
+      const Option<Resources>& _externalResources,
+      size_t _taskCount,
       const Option<string>& _networks,
       const std::vector<std::pair<std::string, std::string>>& _constraints)
     : state(DISCONNECTED),
@@ -380,12 +406,16 @@ public:
       controller(_controller),
       contentType(_contentType),
       killAfter(_killAfter),
+      offerWaitTimeout(_offerWaitTimeout),
       credential(_credential),
       task(_task),
       taskGroup(_taskGroup),
+      externalResources(_externalResources),
+      taskCount(_taskCount),
       networks(_networks),
       constraints(_constraints),
-      launched(false),
+      submittedTaskCount(0),
+      suppressed(false),
       terminatedTaskCount(0) {}
 
   ~CommandScheduler() override {}
@@ -402,6 +432,31 @@ protected:
       process::defer(self(), &Self::disconnected),
       process::defer(self(), &Self::received, lambda::_1),
       credential));
+
+    if (offerWaitTimeout.isSome()) {
+      process::delay(
+          offerWaitTimeout.get(), self(), &Self::onOfferWaitTimeout);
+    }
+  }
+
+  void onOfferWaitTimeout()
+  {
+    if (submittedTaskCount < taskCount) {
+      cerr << "Timed out waiting for offers after launching "
+           << submittedTaskCount << "/" << taskCount << " task(s)" << endl;
+      sendTeardown();
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
+  void sendTeardown()
+  {
+    if (state == SUBSCRIBED && frameworkInfo.has_id()) {
+      Call call;
+      call.set_type(Call::TEARDOWN);
+      call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+      medios->send(call);
+    }
   }
 
   void connected()
@@ -482,16 +537,197 @@ protected:
   {
     CHECK_EQ(SUBSCRIBED, state);
 
+    CHECK_NE(task.isSome(), taskGroup.isSome())
+      << "Either task or task group should be set but not both";
+
+    const string targetRole = frameworkInfo.roles_size() > 0
+      ? frameworkInfo.roles(0)
+      : frameworkInfo.role();
+
+    auto findRoleResources = [&targetRole](
+                                 const Resources& availableUnallocated,
+                                 const Resources& requiredUnreserved)
+      -> Option<Resources> {
+      if (targetRole == "*") {
+        return availableUnallocated.find(requiredUnreserved);
+      }
+
+      Resource::ReservationInfo reservation;
+      reservation.set_type(Resource::ReservationInfo::STATIC);
+      reservation.set_role(targetRole);
+      Option<Resources> reservedMatch = availableUnallocated.find(
+          requiredUnreserved.pushReservation(reservation));
+      if (reservedMatch.isSome()) {
+        return reservedMatch;
+      }
+
+      return availableUnallocated.find(requiredUnreserved);
+    };
+
+    // Stateless single-event co-offer pairing (`P2`): inspect only `offers`
+    // in this single Event::OFFERS without retaining offers across events.
+    if (externalResources.isSome()) {
+      CHECK_SOME(task);
+
+      vector<const Offer*> nodeOffers;
+      vector<const Offer*> extOffers;
+      Resources remainingExtRaw;
+
+      foreach (const Offer& offer, offers) {
+        if (offer.has_node_id()) {
+          nodeOffers.push_back(&offer);
+        } else {
+          extOffers.push_back(&offer);
+          remainingExtRaw += Resources(offer.resources());
+        }
+      }
+
+      hashset<medios::v1::OfferID> consumedOfferIds;
+      const Resources requiredNode = Resources(task->resources());
+      const Resources requiredExt = externalResources.get();
+
+      foreach (const Offer* nodeOffer, nodeOffers) {
+        if (submittedTaskCount >= taskCount) {
+          break;
+        }
+        if (!offerSatisfiesConstraints(*nodeOffer)) {
+          continue;
+        }
+
+        Resources nodeUnalloc = nodeOffer->resources();
+        nodeUnalloc.unallocate();
+
+        Option<Resources> carvedNodeUnalloc =
+          findRoleResources(nodeUnalloc, requiredNode);
+        if (carvedNodeUnalloc.isNone()) {
+          continue;
+        }
+
+        // Carve external slices preserving each Resource's `provider_id` and
+        // `allocation_info`.
+        Resources carvedExtAlloc;
+        bool extSatisfied = true;
+        foreach (const Resource& reqRes, requiredExt) {
+          bool matched = false;
+          foreach (const Resource& cand, remainingExtRaw) {
+            if (cand.name() == reqRes.name() &&
+                cand.type() == medios::v1::Value::SCALAR &&
+                cand.scalar().value() + 1e-9 >= reqRes.scalar().value()) {
+              Resource slice = cand;
+              slice.mutable_scalar()->set_value(reqRes.scalar().value());
+              carvedExtAlloc += slice;
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            extSatisfied = false;
+            break;
+          }
+        }
+
+        if (!extSatisfied) {
+          break;
+        }
+
+        Resources carvedNodeAlloc = carvedNodeUnalloc.get();
+        if (nodeOffer->has_allocation_info()) {
+          carvedNodeAlloc.allocate(nodeOffer->allocation_info().role());
+        }
+
+        remainingExtRaw -= carvedExtAlloc;
+
+        const size_t idx = ++submittedTaskCount;
+        TaskInfo launchTask = task.get();
+        if (taskCount > 1) {
+          const string indexedId =
+            task->task_id().value() + "-" + stringify(idx);
+          launchTask.set_name(indexedId);
+          launchTask.mutable_task_id()->set_value(indexedId);
+        }
+        launchTask.mutable_node_id()->CopyFrom(nodeOffer->node_id());
+
+        Resources fullTaskResources = carvedNodeAlloc + carvedExtAlloc;
+        launchTask.mutable_resources()->CopyFrom(
+            static_cast<const RepeatedPtrField<Resource>&>(fullTaskResources));
+
+        Call call;
+        call.set_type(Call::ACCEPT);
+        call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+        Call::Accept* accept = call.mutable_accept();
+        accept->add_offer_ids()->CopyFrom(nodeOffer->id());
+        consumedOfferIds.insert(nodeOffer->id());
+
+        // Attach external offers needed by this accept (any not yet consumed).
+        foreach (const Offer* extOffer, extOffers) {
+          if (!consumedOfferIds.contains(extOffer->id())) {
+            accept->add_offer_ids()->CopyFrom(extOffer->id());
+            consumedOfferIds.insert(extOffer->id());
+          }
+        }
+
+        Offer::Operation* operation = accept->add_operations();
+        operation->set_type(Offer::Operation::LAUNCH);
+        operation->mutable_launch()->add_task_infos()->CopyFrom(launchTask);
+        accept->mutable_filters()->set_refuse_seconds(0);
+
+        medios->send(call);
+
+        cout << "Submitted task '" << launchTask.name() << "' to node '"
+             << nodeOffer->node_id() << "'" << endl;
+
+        // Remaining external offers in this event were consumed by the ACCEPT
+        // above; any leftover external capacity will be re-offered cleanly on
+        // the next allocation cycle.
+        break;
+      }
+
+      vector<medios::v1::OfferID> toDecline;
+      foreach (const Offer& offer, offers) {
+        if (!consumedOfferIds.contains(offer.id())) {
+          toDecline.push_back(offer.id());
+        }
+      }
+
+      if (!toDecline.empty()) {
+        Call declineCall;
+        declineCall.set_type(Call::DECLINE);
+        declineCall.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+        foreach (const medios::v1::OfferID& id, toDecline) {
+          declineCall.mutable_decline()->add_offer_ids()->CopyFrom(id);
+        }
+        if (submittedTaskCount < taskCount) {
+          declineCall.mutable_decline()->mutable_filters()->set_refuse_seconds(
+              0);
+        }
+        medios->send(declineCall);
+      }
+
+      if (submittedTaskCount >= taskCount && !suppressed) {
+        Call suppressCall;
+        suppressCall.set_type(Call::SUPPRESS);
+        suppressCall.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+        medios->send(suppressCall);
+        suppressed = true;
+      }
+      return;
+    }
+
     foreach (const Offer& offer, offers) {
+      if (!offer.has_node_id()) {
+        Call declineExt;
+        declineExt.set_type(Call::DECLINE);
+        declineExt.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+        declineExt.mutable_decline()->add_offer_ids()->CopyFrom(offer.id());
+        medios->send(declineExt);
+        continue;
+      }
+
       // Strip the allocation from the offer since we use a single role.
       Resources offered = offer.resources();
       offered.unallocate();
 
       Resources requiredResources;
-
-      CHECK_NE(task.isSome(), taskGroup.isSome())
-        << "Either task or task group should be set but not both";
-
       if (task.isSome()) {
         requiredResources = Resources(task->resources());
       } else {
@@ -500,118 +736,107 @@ protected:
         }
       }
 
-      if (!launched &&
+      if (submittedTaskCount < taskCount &&
           offerSatisfiesConstraints(offer) &&
           offered.toUnreserved().contains(requiredResources)) {
         TaskInfo _task;
         TaskGroupInfo _taskGroup;
+        const size_t idx = ++submittedTaskCount;
 
         if (task.isSome()) {
           _task = task.get();
+          if (taskCount > 1) {
+            const string indexedId =
+              task->task_id().value() + "-" + stringify(idx);
+            _task.set_name(indexedId);
+            _task.mutable_task_id()->set_value(indexedId);
+          }
           _task.mutable_node_id()->MergeFrom(offer.node_id());
 
-          // Takes resources first from the specified role, then from '*'.
-          Option<Resources> resources = [&]() {
-            if (frameworkInfo.role() == "*") {
-              return offered.find(Resources(_task.resources()));
-            } else {
-              Resource::ReservationInfo reservation;
-              reservation.set_type(Resource::ReservationInfo::STATIC);
-              reservation.set_role(frameworkInfo.role());
-
-              return offered.find(
-                  Resources(_task.resources()).pushReservation(reservation));
-            }
-          }();
-
+          Option<Resources> resources =
+            findRoleResources(offered, Resources(_task.resources()));
           CHECK_SOME(resources);
 
           _task.mutable_resources()->CopyFrom(resources.get());
         } else {
-          foreach (TaskInfo _task, taskGroup->tasks()) {
-            _task.mutable_node_id()->MergeFrom(offer.node_id());
+          foreach (TaskInfo groupMember, taskGroup->tasks()) {
+            groupMember.mutable_node_id()->MergeFrom(offer.node_id());
 
-            // Takes resources first from the specified role, then from '*'.
-            Option<Resources> resources = [&]() {
-              if (frameworkInfo.role() == "*") {
-                return offered.find(Resources(_task.resources()));
-              } else {
-                Resource::ReservationInfo reservation;
-                reservation.set_type(Resource::ReservationInfo::STATIC);
-                reservation.set_role(frameworkInfo.role());
-
-                return offered.find(
-                    Resources(_task.resources()).pushReservation(reservation));
-              }
-            }();
-
+            Option<Resources> resources =
+              findRoleResources(offered, Resources(groupMember.resources()));
             CHECK_SOME(resources);
 
-            _task.mutable_resources()->CopyFrom(resources.get());
-            _taskGroup.add_tasks()->CopyFrom(_task);
+            groupMember.mutable_resources()->CopyFrom(resources.get());
+            _taskGroup.add_tasks()->CopyFrom(groupMember);
           }
-       }
-       Call call;
-       call.set_type(Call::ACCEPT);
+        }
 
-       CHECK(frameworkInfo.has_id());
-       call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+        Call call;
+        call.set_type(Call::ACCEPT);
 
-       Call::Accept* accept = call.mutable_accept();
-       accept->add_offer_ids()->CopyFrom(offer.id());
+        CHECK(frameworkInfo.has_id());
+        call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
 
-       Offer::Operation* operation = accept->add_operations();
+        Call::Accept* accept = call.mutable_accept();
+        accept->add_offer_ids()->CopyFrom(offer.id());
 
-       if (task.isSome()) {
-         operation->set_type(Offer::Operation::LAUNCH);
-         operation->mutable_launch()->add_task_infos()->CopyFrom(_task);
-       } else {
-         operation->set_type(Offer::Operation::LAUNCH_GROUP);
+        Offer::Operation* operation = accept->add_operations();
 
-         ExecutorInfo* executorInfo =
-           operation->mutable_launch_group()->mutable_executor();
+        if (task.isSome()) {
+          operation->set_type(Offer::Operation::LAUNCH);
+          operation->mutable_launch()->add_task_infos()->CopyFrom(_task);
+        } else {
+          operation->set_type(Offer::Operation::LAUNCH_GROUP);
 
-         executorInfo->set_type(ExecutorInfo::DEFAULT);
-         executorInfo->mutable_executor_id()->set_value(
-             "default-executor");
+          ExecutorInfo* executorInfo =
+            operation->mutable_launch_group()->mutable_executor();
 
-         executorInfo->mutable_framework_id()->CopyFrom(frameworkInfo.id());
-         executorInfo->mutable_resources()->CopyFrom(
-             Resources::parse("cpus:0.1;mem:32;disk:32").get());
+          executorInfo->set_type(ExecutorInfo::DEFAULT);
+          executorInfo->mutable_executor_id()->set_value("default-executor");
 
-         // Setup any CNI networks that the `task_group` needs to
-         // join, in case the `--networks` flag was specified.
-         if (networks.isSome() && !networks->empty()) {
-           ContainerInfo* containerInfo = executorInfo->mutable_container();
-           containerInfo->set_type(ContainerInfo::MEDIOS);
+          executorInfo->mutable_framework_id()->CopyFrom(frameworkInfo.id());
+          executorInfo->mutable_resources()->CopyFrom(
+              Resources::parse("cpus:0.1;mem:32;disk:32").get());
 
-           foreach (const string& network,
-                    strings::tokenize(networks.get(), ",")) {
-             containerInfo->add_network_infos()->set_name(network);
-           }
-         }
+          if (networks.isSome() && !networks->empty()) {
+            ContainerInfo* containerInfo = executorInfo->mutable_container();
+            containerInfo->set_type(ContainerInfo::MEDIOS);
 
-         operation->mutable_launch_group()->mutable_task_group()->CopyFrom(
-             _taskGroup);
-       }
+            foreach (const string& network,
+                     strings::tokenize(networks.get(), ",")) {
+              containerInfo->add_network_infos()->set_name(network);
+            }
+          }
 
-       medios->send(call);
+          operation->mutable_launch_group()->mutable_task_group()->CopyFrom(
+              _taskGroup);
+        }
 
-       if (task.isSome()) {
-         cout << "Submitted task '" << task->name() << "' to node '"
-              << offer.node_id() << "'" << endl;
-       } else {
-         vector<TaskID> taskIds;
+        if (submittedTaskCount < taskCount) {
+          accept->mutable_filters()->set_refuse_seconds(0);
+        }
 
-         foreach (const TaskInfo& _task, taskGroup->tasks()) {
-           taskIds.push_back(_task.task_id());
-         }
+        medios->send(call);
 
-         cout << "Submitted task group with tasks "<< taskIds
-              << " to node '" << offer.node_id() << "'" << endl;
-       }
+        if (task.isSome()) {
+          cout << "Submitted task '" << _task.name() << "' to node '"
+               << offer.node_id() << "'" << endl;
+        } else {
+          vector<TaskID> taskIds;
+          foreach (const TaskInfo& groupMember, taskGroup->tasks()) {
+            taskIds.push_back(groupMember.task_id());
+          }
+          cout << "Submitted task group with tasks " << taskIds
+               << " to node '" << offer.node_id() << "'" << endl;
+        }
 
-       launched = true;
+        if (submittedTaskCount >= taskCount && !suppressed) {
+          Call suppressCall;
+          suppressCall.set_type(Call::SUPPRESS);
+          suppressCall.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+          medios->send(suppressCall);
+          suppressed = true;
+        }
       } else {
         Call call;
         call.set_type(Call::DECLINE);
@@ -621,14 +846,19 @@ protected:
 
         Call::Decline* decline = call.mutable_decline();
         decline->add_offer_ids()->CopyFrom(offer.id());
+        if (submittedTaskCount < taskCount) {
+          decline->mutable_filters()->set_refuse_seconds(0);
+        }
 
         medios->send(call);
 
-        call.Clear();
-        call.set_type(Call::SUPPRESS);
-        call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
-
-        medios->send(call);
+        if (submittedTaskCount >= taskCount && !suppressed) {
+          call.Clear();
+          call.set_type(Call::SUPPRESS);
+          call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+          medios->send(call);
+          suppressed = true;
+        }
       }
     }
   }
@@ -740,12 +970,16 @@ protected:
       CHECK_NE(task.isSome(), taskGroup.isSome())
         << "Either task or task group should be set but not both";
 
-      if (task.isSome()) {
-        terminate(self());
-      } else {
-        terminatedTaskCount++;
+      terminatedTaskCount++;
 
+      if (task.isSome()) {
+        if (static_cast<size_t>(terminatedTaskCount) >= taskCount) {
+          sendTeardown();
+          terminate(self());
+        }
+      } else {
         if (terminatedTaskCount == taskGroup->tasks().size()) {
+          sendTeardown();
           terminate(self());
         }
       }
@@ -764,12 +998,16 @@ private:
   const string controller;
   medios::ContentType contentType;
   const Option<Duration> killAfter;
+  const Option<Duration> offerWaitTimeout;
   const Option<Credential> credential;
   const Option<TaskInfo> task;
   const Option<TaskGroupInfo> taskGroup;
+  const Option<Resources> externalResources;
+  const size_t taskCount;
   const Option<string> networks;
   const std::vector<std::pair<std::string, std::string>> constraints;
-  bool launched;
+  size_t submittedTaskCount;
+  bool suppressed;
   int terminatedTaskCount;
   Owned<Medios> medios;
 };
@@ -958,7 +1196,9 @@ int main(int argc, char** argv)
           << " capability '" << capability << "'";
       }
 
-      if (type != FrameworkInfo::Capability::GPU_RESOURCES) {
+      if (type != FrameworkInfo::Capability::GPU_RESOURCES &&
+          type != FrameworkInfo::Capability::EXTERNAL_RESOURCES &&
+          type != FrameworkInfo::Capability::MULTI_ROLE) {
         EXIT(EXIT_FAILURE)
           << "Flags '--framework_capabilities' specifies an unsupported"
           << " capability '" << capability << "'";
@@ -966,6 +1206,38 @@ int main(int argc, char** argv)
 
       frameworkCapabilities.push_back(type);
     }
+  }
+
+  if (flags.task_count == 0) {
+    EXIT(EXIT_FAILURE) << "--task_count must be at least 1";
+  }
+
+  Option<Resources> parsedExternalResources = None();
+  if (flags.external_resources.isSome() &&
+      !strings::trim(flags.external_resources.get()).empty()) {
+    if (flags.task_group.isSome()) {
+      EXIT(EXIT_FAILURE)
+        << "--external_resources cannot be combined with --task_group";
+    }
+
+    Try<Resources> extRes = Resources::parse(flags.external_resources.get());
+    if (extRes.isError()) {
+      EXIT(EXIT_FAILURE)
+        << "Failed to parse --external_resources '"
+        << flags.external_resources.get() << "': " << extRes.error();
+    }
+    foreach (const Resource& r, extRes.get()) {
+      if (r.type() != medios::v1::Value::SCALAR) {
+        EXIT(EXIT_FAILURE)
+          << "--external_resources only supports SCALAR resources; got '"
+          << r.name() << "'";
+      }
+    }
+    parsedExternalResources = extRes.get();
+    frameworkCapabilities.push_back(
+        FrameworkInfo::Capability::EXTERNAL_RESOURCES);
+    frameworkCapabilities.push_back(
+        FrameworkInfo::Capability::MULTI_ROLE);
   }
 
   Option<vector<Volume>> volumes = None();
@@ -991,14 +1263,19 @@ int main(int argc, char** argv)
   FrameworkInfo frameworkInfo;
   frameworkInfo.set_user(user.get());
   frameworkInfo.set_name("medios-execute instance");
-  frameworkInfo.set_role(flags.role);
+  if (parsedExternalResources.isSome()) {
+    frameworkInfo.add_roles(flags.role);
+  } else {
+    frameworkInfo.set_role(flags.role);
+  }
   frameworkInfo.set_checkpoint(flags.checkpoint);
   Try<string> hostname = net::hostname();
   if (hostname.isSome()) {
     frameworkInfo.set_hostname(hostname.get());
   }
-  foreach (const FrameworkInfo::Capability::Type& capability,
-           frameworkCapabilities) {
+  std::set<FrameworkInfo::Capability::Type> uniqueCaps(
+      frameworkCapabilities.begin(), frameworkCapabilities.end());
+  foreach (const FrameworkInfo::Capability::Type& capability, uniqueCaps) {
     frameworkInfo.add_capabilities()->set_type(capability);
   }
 
@@ -1136,15 +1413,36 @@ int main(int argc, char** argv)
     }
   }
 
+  if (parsedExternalResources.isSome()) {
+    CHECK_SOME(taskInfo);
+    medios::v1::OfferFilters roleFilters;
+    medios::v1::OfferFilters::ResourceQuantities* rq =
+      roleFilters.mutable_min_allocatable_resources()->add_quantities();
+
+    foreach (const Resource& r, taskInfo->resources()) {
+      if (r.type() == medios::v1::Value::SCALAR) {
+        (*rq->mutable_quantities())[r.name()] = r.scalar();
+      }
+    }
+    foreach (const Resource& r, parsedExternalResources.get()) {
+      frameworkInfo.add_external_resource_names(r.name());
+      (*rq->mutable_quantities())[r.name()] = r.scalar();
+    }
+    (*frameworkInfo.mutable_offer_filters())[flags.role] = roleFilters;
+  }
+
   Owned<CommandScheduler> scheduler(
       new CommandScheduler(
         frameworkInfo,
         flags.controller,
         contentType,
         flags.kill_after,
+        flags.offer_wait_timeout,
         credential,
         taskInfo,
         taskGroup,
+        parsedExternalResources,
+        flags.task_count,
         flags.networks,
         constraints));
 

@@ -875,7 +875,8 @@ void HierarchicalAllocatorProcess::activateFramework(
   foreach (const string& role, framework.roles) {
     Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
 
-    if (!framework.suppressedRoles.count(role)) {
+    if (!framework.suppressedRoles.count(role) &&
+        !framework.externalGatedRoles.count(role)) {
       frameworkSorter->activate(frameworkId.value());
     }
   }
@@ -954,6 +955,7 @@ void HierarchicalAllocatorProcess::updateFramework(
 
     framework.metrics->removeSubscribedRole(role);
     framework.suppressedRoles.erase(role);
+    framework.externalGatedRoles.erase(role);
   }
 
   framework.info = frameworkInfo;
@@ -2090,7 +2092,9 @@ void HierarchicalAllocatorProcess::reviveRoles(
   foreach (const string& role, roles) {
     Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
 
-    frameworkSorter->activate(framework.frameworkId.value());
+    if (framework.active && !framework.externalGatedRoles.count(role)) {
+      frameworkSorter->activate(framework.frameworkId.value());
+    }
     framework.suppressedRoles.erase(role);
     framework.metrics->reviveRole(role);
   }
@@ -2113,6 +2117,46 @@ void HierarchicalAllocatorProcess::reviveOffers(
   reviveRoles(framework, roles.empty() ? framework.roles : roles);
 
   generateOffers();
+}
+
+
+void HierarchicalAllocatorProcess::setExternalRoleGated(
+    const FrameworkID& frameworkId,
+    const set<string>& gatedRoles)
+{
+  CHECK(initialized);
+
+  Option<Framework*> framework_ = getFramework(frameworkId);
+  if (framework_.isNone()) {
+    return;
+  }
+
+  Framework& framework = *framework_.get();
+  const set<string> effectiveGated = gatedRoles & framework.roles;
+
+  foreach (const string& role, effectiveGated - framework.externalGatedRoles) {
+    Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
+    frameworkSorter->deactivate(frameworkId.value());
+  }
+
+  bool anyUngated = false;
+  foreach (const string& role, framework.externalGatedRoles - effectiveGated) {
+    if (framework.active && !framework.suppressedRoles.count(role)) {
+      Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
+      frameworkSorter->activate(frameworkId.value());
+      anyUngated = true;
+    }
+  }
+
+  framework.externalGatedRoles = effectiveGated;
+
+  const bool hasUngatedActiveRole =
+    framework.active &&
+    !(framework.roles - framework.suppressedRoles - effectiveGated).empty();
+
+  if (anyUngated || hasUngatedActiveRole) {
+    generateOffers();
+  }
 }
 
 

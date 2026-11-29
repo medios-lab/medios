@@ -110,6 +110,15 @@ createRegistryResourceProvider(const ResourceProviderInfo& resourceProviderInfo)
   resourceProvider.set_name(resourceProviderInfo.name());
   resourceProvider.set_type(resourceProviderInfo.type());
 
+  if (resourceProviderInfo.has_external()) {
+    if (resourceProviderInfo.external().has_lifecycle()) {
+      resourceProvider.set_external_lifecycle(
+          resourceProviderInfo.external().lifecycle());
+    }
+    resourceProvider.set_requires_node_publish(
+        resourceProviderInfo.external().requires_node_publish());
+  }
+
   return resourceProvider;
 }
 
@@ -145,7 +154,9 @@ class ResourceProviderManagerProcess
   : public Process<ResourceProviderManagerProcess>
 {
 public:
-  ResourceProviderManagerProcess(Owned<Registrar> _registrar);
+  ResourceProviderManagerProcess(
+      Owned<Registrar> _registrar,
+      const Option<string>& _controllerId);
 
   Future<http::Response> api(
       const http::Request& request,
@@ -221,6 +232,7 @@ private:
   };
 
   Owned<Registrar> registrar;
+  const Option<string> controllerId;
   Promise<Nothing> recovered;
 
   Metrics metrics;
@@ -228,9 +240,11 @@ private:
 
 
 ResourceProviderManagerProcess::ResourceProviderManagerProcess(
-    Owned<Registrar> _registrar)
+    Owned<Registrar> _registrar,
+    const Option<string>& _controllerId)
   : ProcessBase(process::ID::generate("resource-provider-manager")),
     registrar(std::move(_registrar)),
+    controllerId(_controllerId),
     metrics(*this)
 {
   CHECK_NOTNULL(registrar.get());
@@ -327,6 +341,27 @@ Future<http::Response> ResourceProviderManagerProcess::api(
         }
 
         if (call.type() == Call::SUBSCRIBE) {
+          const ResourceProviderInfo& rpInfo =
+            call.subscribe().resource_provider_info();
+          if (controllerId.isSome()) {
+            if (!rpInfo.has_external()) {
+              return BadRequest(
+                  "Controller resource provider endpoint accepts only "
+                  "external resource providers");
+            }
+            if (!rpInfo.external().has_lifecycle() ||
+                rpInfo.external().lifecycle() ==
+                  ResourceProviderInfo::ExternalInfo::UNKNOWN) {
+              return BadRequest(
+                  "External resource provider must specify REUSABLE or "
+                  "CONSUMABLE lifecycle");
+            }
+          } else if (rpInfo.has_external()) {
+            return BadRequest(
+                "External resource providers must subscribe to the controller "
+                "endpoint, not a node");
+          }
+
           // We default to JSON 'Content-Type' in the response since an empty
           // 'Accept' header results in all media types considered acceptable.
           ContentType acceptType = ContentType::JSON;
@@ -493,6 +528,9 @@ void ResourceProviderManagerProcess::applyOperation(
   event.mutable_apply_operation()
     ->mutable_resource_version_uuid()
     ->CopyFrom(message.resource_version_uuid().uuid());
+  if (controllerId.isSome()) {
+    event.mutable_apply_operation()->set_controller_id(controllerId.get());
+  }
 
   if (!resourceProvider->http.send(event)) {
     LOG(WARNING) << "Failed to send operation '" << operation.id() << "' "
@@ -806,34 +844,45 @@ void ResourceProviderManagerProcess::subscribe(
     const ResourceProviderID& resourceProviderId = resourceProviderInfo.id();
 
     if (!resourceProviders.known.contains(resourceProviderId)) {
-      LOG(INFO)
-        << "Dropping resubscription attempt of resource provider with ID "
-        << resourceProviderId
-        << " since it is unknown";
+      if (resourceProviderInfo.has_external()) {
+        // External resource providers checkpoint their assigned provider_id so
+        // re-registration after an in-memory or clean controller restart
+        // preserves provider identity across running tasks and retained claims.
+        admitResourceProvider =
+          registrar->apply(
+              Owned<medios::resource_provider::Registrar::Operation>(
+                  new AdmitResourceProvider(
+                      createRegistryResourceProvider(resourceProvider->info))));
+      } else {
+        LOG(INFO)
+          << "Dropping resubscription attempt of resource provider with ID "
+          << resourceProviderId
+          << " since it is unknown";
 
-      return;
+        return;
+      }
+    } else {
+      // Check whether the resource provider has change
+      // information which should be static.
+      medios::resource_provider::registry::ResourceProvider resourceProvider_ =
+        createRegistryResourceProvider(resourceProvider->info);
+
+      const medios::resource_provider::registry::ResourceProvider&
+        storedResourceProvider = resourceProviders.known.at(resourceProviderId);
+
+      if (resourceProvider_ != storedResourceProvider) {
+        LOG(INFO)
+          << "Dropping resubscription attempt of resource provider "
+          << resourceProvider_
+          << " since it does not match the previous information "
+          << storedResourceProvider;
+        return;
+      }
+
+      // If the resource provider is known we do not need to admit it
+      // again, and the registrar operation implicitly succeeded.
+      admitResourceProvider = true;
     }
-
-    // Check whether the resource provider has change
-    // information which should be static.
-    medios::resource_provider::registry::ResourceProvider resourceProvider_ =
-      createRegistryResourceProvider(resourceProvider->info);
-
-    const medios::resource_provider::registry::ResourceProvider&
-      storedResourceProvider = resourceProviders.known.at(resourceProviderId);
-
-    if (resourceProvider_ != storedResourceProvider) {
-      LOG(INFO)
-        << "Dropping resubscription attempt of resource provider "
-        << resourceProvider_
-        << " since it does not match the previous information "
-        << storedResourceProvider;
-      return;
-    }
-
-    // If the resource provider is known we do not need to admit it
-    // again, and the registrar operation implicitly succeeded.
-    admitResourceProvider = true;
   }
 
   admitResourceProvider.onAny(defer(
@@ -861,16 +910,17 @@ void ResourceProviderManagerProcess::_subscribe(
     << " as registry update was rejected";
 
   const ResourceProviderID& resourceProviderId = resourceProvider->info.id();
+  const id::UUID streamId = resourceProvider->http.streamId;
 
   resourceProvider->http.closed()
     .onAny(defer(self(), [=](const Future<Nothing>& future) {
-      // Iff the remote side closes the HTTP connection, the future will be
-      // ready. We will remove the resource provider in that case.
-      // This side closes the HTTP connection only when removing a resource
-      // provider, therefore we shouldn't try to remove it again here.
-      if (future.isReady()) {
-        CHECK(resourceProviders.subscribed.contains(resourceProviderId));
+      if (!resourceProviders.subscribed.contains(resourceProviderId) ||
+          resourceProviders.subscribed.at(resourceProviderId)->http.streamId !=
+            streamId) {
+        return;
+      }
 
+      if (future.isReady()) {
         // NOTE: All pending futures of publish requests for the resource
         // provider will become failed.
         resourceProviders.subscribed.erase(resourceProviderId);
@@ -921,6 +971,9 @@ void ResourceProviderManagerProcess::_subscribe(
   event.set_type(Event::SUBSCRIBED);
   event.mutable_subscribed()->mutable_provider_id()
     ->CopyFrom(resourceProviderId);
+  if (controllerId.isSome()) {
+    event.mutable_subscribed()->set_controller_id(controllerId.get());
+  }
 
   if (!_resourceProvider->http.send(event)) {
     LOG(WARNING) << "Failed to send SUBSCRIBED event to resource provider "
@@ -1017,7 +1070,10 @@ void ResourceProviderManagerProcess::updateState(
       resourceProvider->info.id(),
       update.resource_version_uuid(),
       update.resources(),
-      std::move(operations)};
+      std::move(operations),
+      update.has_accounting_epoch()
+        ? Option<string>(update.accounting_epoch())
+        : Option<string>::none()};
 
   ResourceProviderMessage message;
   message.type = ResourceProviderMessage::Type::UPDATE_STATE;
@@ -1103,8 +1159,12 @@ ResourceProviderManagerProcess::Metrics::~Metrics()
 }
 
 
-ResourceProviderManager::ResourceProviderManager(Owned<Registrar> registrar)
-  : process(new ResourceProviderManagerProcess(std::move(registrar)))
+ResourceProviderManager::ResourceProviderManager(
+    Owned<Registrar> registrar,
+    const Option<string>& controllerId)
+  : process(new ResourceProviderManagerProcess(
+        std::move(registrar),
+        controllerId))
 {
   spawn(CHECK_NOTNULL(process.get()));
 }

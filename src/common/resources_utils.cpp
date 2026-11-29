@@ -129,6 +129,8 @@ Try<vector<TResourceConversion>> getResourceConversions(
     case TOperation::LAUNCH_GROUP:
     case TOperation::CREATE_DISK:
     case TOperation::DESTROY_DISK:
+    case TOperation::RESERVE_CONSUMABLE:
+    case TOperation::RELEASE_CONSUMABLE:
       return Error("Operation not supported");
 
     case TOperation::RESERVE: {
@@ -341,6 +343,18 @@ Result<ResourceProviderID> getResourceProviderId(
       break;
     case Offer::Operation::DESTROY_DISK:
       resource = operation.destroy_disk().source();
+      break;
+    case Offer::Operation::RESERVE_CONSUMABLE:
+      if (operation.reserve_consumable().resources().empty()) {
+        return Error("Operation contains no resources");
+      }
+      resource = operation.reserve_consumable().resources(0);
+      break;
+    case Offer::Operation::RELEASE_CONSUMABLE:
+      if (operation.release_consumable().resources().empty()) {
+        return Error("Operation contains no resources");
+      }
+      resource = operation.release_consumable().resources(0);
       break;
     case Offer::Operation::UNKNOWN:
       return Error("Unknown offer operation");
@@ -853,6 +867,82 @@ Option<Error> validateAndUpgradeResources(Offer::Operation* operation)
 
       if (error.isSome()) {
         return error;
+      }
+
+      break;
+    }
+    case Offer::Operation::RESERVE_CONSUMABLE: {
+      if (!operation->has_reserve_consumable()) {
+        return Error(
+            "A RESERVE_CONSUMABLE offer operation must have"
+            " the Offer.Operation.reserve_consumable field set.");
+      }
+
+      if (operation->reserve_consumable().resources().empty()) {
+        return Error(
+            "A RESERVE_CONSUMABLE offer operation must contain"
+            " at least one resource.");
+      }
+
+      Option<Error> error =
+        Resources::validate(operation->reserve_consumable().resources());
+      if (error.isSome()) {
+        return error;
+      }
+
+      Option<ResourceProviderID> providerId;
+      foreach (
+          const Resource& resource,
+          operation->reserve_consumable().resources()) {
+        if (!resource.has_provider_id()) {
+          return Error(
+              "A RESERVE_CONSUMABLE resource must have provider_id set.");
+        }
+        if (providerId.isNone()) {
+          providerId = resource.provider_id();
+        } else if (providerId.get() != resource.provider_id()) {
+          return Error(
+              "All resources in a RESERVE_CONSUMABLE operation must share"
+              " one provider_id.");
+        }
+      }
+
+      break;
+    }
+    case Offer::Operation::RELEASE_CONSUMABLE: {
+      if (!operation->has_release_consumable()) {
+        return Error(
+            "A RELEASE_CONSUMABLE offer operation must have"
+            " the Offer.Operation.release_consumable field set.");
+      }
+
+      if (operation->release_consumable().resources().empty()) {
+        return Error(
+            "A RELEASE_CONSUMABLE offer operation must contain"
+            " at least one resource.");
+      }
+
+      Option<Error> error =
+        Resources::validate(operation->release_consumable().resources());
+      if (error.isSome()) {
+        return error;
+      }
+
+      Option<ResourceProviderID> providerId;
+      foreach (
+          const Resource& resource,
+          operation->release_consumable().resources()) {
+        if (!resource.has_provider_id()) {
+          return Error(
+              "A RELEASE_CONSUMABLE resource must have provider_id set.");
+        }
+        if (providerId.isNone()) {
+          providerId = resource.provider_id();
+        } else if (providerId.get() != resource.provider_id()) {
+          return Error(
+              "All resources in a RELEASE_CONSUMABLE operation must share"
+              " one provider_id.");
+        }
       }
 
       break;

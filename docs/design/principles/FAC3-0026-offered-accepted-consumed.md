@@ -59,20 +59,18 @@ The internal vocabulary is *NOP — not our problem*. When a feature proposal ar
 
 ## §3. Mechanism for consumables
 
-This principle would be empty if there were no way to model consumable resources in the offered/accepted/consumed loop. There is: the **Resource Provider API**, defined in `include/mesos/resource_provider/resource_provider.proto`, preserved in medios through the strip (STRIP-007, STRIP-008, STRIP-014) interface-only.
+This principle would be empty if there were no way to model consumable resources in the offered/accepted/consumed loop. There is: the **External Resource Provider (ERP) API**, built on `include/medios/resource_provider/resource_provider.proto` and `include/medios/v1/resource_provider/resource_provider.proto`, preserved in medios through the strip (STRIP-007, STRIP-008, STRIP-014) and mounted on the controller at `/api/v1/resource_provider` (`docs/design/ERP-V2-PROTOCOL-SPEC.md`).
 
-A Resource Provider is an external process that subscribes to the controller and sends `Call::UPDATE_STATE` carrying the resources it provides, point-in-time. The controller offers those resources to frameworks via the standard offer cycle, allocates them via DRF, decrements on accept. The provider's internal logic — refill, billing top-up, calendar reset, manual operator adjustment — is invisible to the controller. The provider sends the next `UPDATE_STATE` when its state changes; the controller updates its view; the loop continues.
+Each External Resource Provider registration models a single cluster-scoped resource pool with one uniform accounting lifecycle (`REUSABLE` or `CONSUMABLE`) and an optional `accounting_epoch`. For a `CONSUMABLE` pool, the provider subscribes to the controller and sends `Call::UPDATE_STATE` carrying `available_for_new_reservations`, point-in-time. When DRF allocates compute node offers to an opted-in HTTP v1 framework, `Controller::offer` attaches compatible external pool offers in the **same `Event::OFFERS`**, validates joint acceptance in `Offer::Operation::LAUNCH`, gates task dispatch on `Event::APPLY_OPERATION` (`RESERVE_CONSUMABLE`), and never restores consumable capacity on task exit. Whatever happens inside the provider — partial-spend settlement, rolling window refill, calendar rollover, manual operator adjustment — remains invisible to the controller; the provider sends the next `UPDATE_STATE` and the controller updates its view.
 
-This is the *"new machine joining the cluster"* analogy stated precisely: a Resource Provider advertises what exists right now, the controller takes the advertisement at face value, no questions asked about how that state came to be.
+This is the *"new machine joining the cluster"* analogy stated precisely: a Resource Provider advertises what is available right now, and the controller takes the advertisement at face value, no questions asked about how that balance came to be.
 
-Wire-level evidence:
+Wire-level seams (`docs/design/ERP-V2-PROTOCOL-SPEC.md`):
 
-- `ResourceProviderInfo` (`mesos.proto:1117`): identifies a provider.
-- `Resource.resource_provider_id` (`mesos.proto:1242`, semantics at `mesos.proto:2629-2638`): a resource without a `node_id` but with a `resource_provider_id` is a provider-scoped resource — cluster-global by construction, not tied to any node.
-- `Call::UPDATE_STATE` (`resource_provider.proto:142-163`): provider-to-controller state advertisement, with `resource_version_uuid` for staleness detection.
-- `Event::APPLY_OPERATION` (`resource_provider.proto:49-69`): controller-to-provider notification that a framework's accept references this provider's resources.
-
-The proto already supports the principle. The medios task is to land an implementation that respects it.
+- `ResourceProviderInfo::ExternalInfo` (`medios.proto`): declares pool lifecycle (`REUSABLE` vs `CONSUMABLE`), `requires_node_publish`, optional `accounting_epoch`, and optional `required_node_attributes`.
+- `Resource.provider_id` + node-less `Offer` (`medios.proto`): an external pool `Offer` omits `node_id` and `hostname`, carries `provider_id` on its `Resource` entries, and is delivered alongside node `Offer`s in one coordinated `OFFERS` event so stateless frameworks accept or decline in a single turn.
+- `Call::UPDATE_STATE` (`resource_provider.proto`): provider-to-controller state advertisement correlated via `operations`, `resource_version_uuid`, and optional `accounting_epoch`.
+- `Event::APPLY_OPERATION` (`resource_provider.proto`): controller-to-provider reservation (`RESERVE_CONSUMABLE`) and deterministic pre-dispatch rollback (`RELEASE_CONSUMABLE`, emitted strictly when zero task execution occurred prior to `RunTaskMessage`), fenced by `controller_id`.
 
 ### §3.1. Worked example — CPU (existing model)
 
@@ -120,7 +118,7 @@ The 0.07 difference between $0.25 declared and $0.18 actual is the operator's vi
 - **DR-021** (#42): kept the OCI image execution path through the strip; explicit precedent for keeping abstractions whose impls are stubbed.
 - **STRIP-007** (#28, closed): stripped CSI + Storage Resource Provider impls. Kept the Resource Provider API.
 - **STRIP-008** (#29, closed): kept the Resource Provider framework as an abstract surface even though no Local Resource Providers ship in medios.
-- **STRIP-014** (#62, closed): originally proposed to stub concrete Resource Provider impls. Closed 2026-05-24 as **deferred, not executed** — the project direction after STRIP-008 and the alpha.zero test-port work (#111) was to keep the Resource Provider framework as a real platform seam, not only headers. ~2.8K lines of RP framework code remain in tree (`src/resource_provider/`). The `/api/v1/resource_provider` HTTP endpoint is live on the node (`src/node/node.cpp:801`). This is the lineage-preservation move that makes FAC3-0026 implementable today, with no medios code changes required.
+- **STRIP-014** (#62, closed): originally proposed to stub concrete Resource Provider impls. Closed 2026-05-24 as **deferred, not executed** — ~2.8K lines of RP framework code remain in tree (`src/resource_provider/`), reused directly by mounting `ResourceProviderManager` + `ControllerRegistrar` on the controller (`docs/design/ERP-V2-PROTOCOL-SPEC.md`) alongside coordinated external co-offering in `Controller::offer` and node no-publish verification.
 - **DR-007** (lineage preservation): when stripping, keep interfaces and call sites; stub the impls; don't excise concepts. This document is what FAC3-0026 cashes in.
 
 ---

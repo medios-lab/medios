@@ -41,7 +41,8 @@ class ResourceProviderManager
 {
 public:
   ResourceProviderManager(
-      process::Owned<resource_provider::Registrar> registrar);
+      process::Owned<resource_provider::Registrar> registrar,
+      const Option<std::string>& controllerId = None());
 
   ~ResourceProviderManager();
 

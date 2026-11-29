@@ -2179,6 +2179,11 @@ void Node::handleRunTaskMessage(
     const UPID& from,
     RunTaskMessage&& runTaskMessage)
 {
+  if (controller == from) {
+    recordExternalNoPrepProviders(
+        runTaskMessage.external_no_prep_provider_ids());
+  }
+
   runTask(
       from,
       runTaskMessage.framework(),
@@ -3132,10 +3137,15 @@ void Node::__run(
           kill = "Task assumes outdated resource state";
         }
       } else {
+        if (externalNoPrepProviderIds.contains(resourceProviderId.get())) {
+          continue;
+        }
+
         ResourceProvider* resourceProvider =
           getResourceProvider(resourceProviderId.get());
 
         if (resourceProvider == nullptr ||
+            !receivedResourceVersions.contains(resourceProviderId.get()) ||
             resourceProvider->resourceVersion !=
               receivedResourceVersions.at(resourceProviderId.get())) {
           kill = "Task assumes outdated resource state";
@@ -4029,6 +4039,11 @@ void Node::handleRunTaskGroupMessage(
     const UPID& from,
     RunTaskGroupMessage&& runTaskGroupMessage)
 {
+  if (controller == from) {
+    recordExternalNoPrepProviders(
+        runTaskGroupMessage.external_no_prep_provider_ids());
+  }
+
   runTaskGroup(
       from,
       runTaskGroupMessage.framework(),
@@ -8548,6 +8563,21 @@ Future<Nothing> Node::_recover()
 {
   LOG(INFO) << "Recovering executors";
 
+  const string extNoPrepPath = path::join(metaDir, "external_no_prep_providers");
+  if (os::exists(extNoPrepPath)) {
+    Try<string> readExt = os::read(extNoPrepPath);
+    if (readExt.isSome()) {
+      foreach (const string& line, strings::tokenize(readExt.get(), "\n")) {
+        const string trimmed = strings::trim(line);
+        if (!trimmed.empty()) {
+          ResourceProviderID id;
+          id.set_value(trimmed);
+          externalNoPrepProviderIds.insert(id);
+        }
+      }
+    }
+  }
+
   // Alow HTTP based executors to subscribe after the
   // containerizer recovery is complete.
   recoveryInfo.reconnect = true;
@@ -9636,6 +9666,32 @@ ResourceProvider* Node::getResourceProvider(const ResourceProviderID& id) const
 }
 
 
+void Node::recordExternalNoPrepProviders(
+    const RepeatedPtrField<ResourceProviderID>& providerIds)
+{
+  bool changed = false;
+  foreach (const ResourceProviderID& id, providerIds) {
+    if (!externalNoPrepProviderIds.contains(id)) {
+      externalNoPrepProviderIds.insert(id);
+      changed = true;
+    }
+  }
+
+  if (changed && flags.work_dir != "" && os::exists(metaDir)) {
+    string content;
+    foreach (const ResourceProviderID& id, externalNoPrepProviderIds) {
+      content += id.value() + "\n";
+    }
+    const string path = path::join(metaDir, "external_no_prep_providers");
+    Try<Nothing> checkpointed = state::checkpoint(path, content);
+    if (checkpointed.isError()) {
+      LOG(WARNING) << "Failed to checkpoint external no-prep providers to '"
+                   << path << "': " << checkpointed.error();
+    }
+  }
+}
+
+
 Future<Nothing> Node::markResourceProviderGone(
     const ResourceProviderID& resourceProviderId) const
 {
@@ -9727,7 +9783,8 @@ Future<Nothing> Node::publishResources(
 {
   hashset<ResourceProviderID> resourceProviderIds;
   foreach (const Resource& resource, resources) {
-    if (resource.has_provider_id()) {
+    if (resource.has_provider_id() &&
+        !externalNoPrepProviderIds.contains(resource.provider_id())) {
       resourceProviderIds.insert(resource.provider_id());
     }
   }

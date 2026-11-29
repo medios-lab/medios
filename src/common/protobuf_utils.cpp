@@ -897,6 +897,22 @@ void injectAllocationInfo(
       break;
     }
 
+    case Offer::Operation::RESERVE_CONSUMABLE: {
+      inject(
+          operation->mutable_reserve_consumable()->mutable_resources(),
+          allocationInfo);
+
+      break;
+    }
+
+    case Offer::Operation::RELEASE_CONSUMABLE: {
+      inject(
+          operation->mutable_release_consumable()->mutable_resources(),
+          allocationInfo);
+
+      break;
+    }
+
     case Offer::Operation::UNKNOWN:
       break; // No-op.
   }
@@ -1005,6 +1021,18 @@ void stripAllocationInfo(Offer::Operation* operation)
       break;
     }
 
+    case Offer::Operation::RESERVE_CONSUMABLE: {
+      strip(operation->mutable_reserve_consumable()->mutable_resources());
+
+      break;
+    }
+
+    case Offer::Operation::RELEASE_CONSUMABLE: {
+      strip(operation->mutable_release_consumable()->mutable_resources());
+
+      break;
+    }
+
     case Offer::Operation::UNKNOWN:
       break; // No-op.
   }
@@ -1018,6 +1046,8 @@ bool isSpeculativeOperation(const Offer::Operation& operation)
     case Offer::Operation::LAUNCH_GROUP:
     case Offer::Operation::CREATE_DISK:
     case Offer::Operation::DESTROY_DISK:
+    case Offer::Operation::RESERVE_CONSUMABLE:
+    case Offer::Operation::RELEASE_CONSUMABLE:
       return false;
     case Offer::Operation::RESERVE:
     case Offer::Operation::UNRESERVE:
@@ -1159,6 +1189,10 @@ Try<Resources> getConsumedResources(const Offer::Operation& operation)
       return operation.create_disk().source();
     case Offer::Operation::DESTROY_DISK:
       return operation.destroy_disk().source();
+    case Offer::Operation::RESERVE_CONSUMABLE:
+      return Resources(operation.reserve_consumable().resources());
+    case Offer::Operation::RELEASE_CONSUMABLE:
+      return Resources();
     case Offer::Operation::RESERVE:
     case Offer::Operation::UNRESERVE:
     case Offer::Operation::CREATE:

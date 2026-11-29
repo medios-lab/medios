@@ -86,6 +86,7 @@ set(MEDIOS_RUNTIME_SOURCES
   controller/detector/etcd.cpp
   controller/detector/standalone.cpp
   controller/etcd/client.cpp
+  controller/external_resources.cpp
   controller/flags.cpp
   controller/framework.cpp
   controller/http.cpp
@@ -369,6 +370,9 @@ add_subdirectory(modules/gpu)
 
 add_executable(medios-execute cli/execute.cpp)
 target_link_libraries(medios-execute PRIVATE medios medios_compile_flags)
+
+add_executable(medios-external-provider resource_provider/external_provider_main.cpp)
+target_link_libraries(medios-external-provider PRIVATE medios medios_compile_flags)
 
 # Starts an in-process cluster (controller + allocator + node) for testing.
 # Execution is real only up to the containerizer; pair with --resources to
