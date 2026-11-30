@@ -1386,6 +1386,16 @@ public:
     return process::dispatch(self(), &Self::_setMaxTasks, maxTasks);
   }
 
+  process::Future<Nothing> sendSuppress()
+  {
+    return process::dispatch(self(), &Self::_sendSuppress);
+  }
+
+  process::Future<Nothing> sendRevive()
+  {
+    return process::dispatch(self(), &Self::_sendRevive);
+  }
+
   size_t offerEventsCount() const { return offerEventsCount_.load(); }
   size_t tasksLaunchedCount() const { return launchedCount_.load(); }
   size_t tasksRunningCount() const { return runningCount_.load(); }
@@ -1505,6 +1515,24 @@ private:
   Nothing _setMaxTasks(size_t maxTasks)
   {
     cfg_.maxTasks = maxTasks;
+    return Nothing();
+  }
+
+  Nothing _sendSuppress()
+  {
+    mv1::scheduler::Call call;
+    call.set_type(mv1::scheduler::Call::SUPPRESS);
+    call.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
+    medios_->send(call);
+    return Nothing();
+  }
+
+  Nothing _sendRevive()
+  {
+    mv1::scheduler::Call call;
+    call.set_type(mv1::scheduler::Call::REVIVE);
+    call.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
+    medios_->send(call);
     return Nothing();
   }
 

@@ -3710,8 +3710,12 @@ void Controller::suppress(
     roles.insert(role);
   }
 
-  foreach (const string& role, roles) {
-    framework->suppressedRoles.insert(role);
+  if (roles.empty()) {
+    framework->suppressedRoles = framework->roles;
+  } else {
+    foreach (const string& role, roles) {
+      framework->suppressedRoles.insert(role);
+    }
   }
 
   allocator->suppressOffers(framework->id(), roles);

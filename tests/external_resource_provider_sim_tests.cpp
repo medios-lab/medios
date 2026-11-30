@@ -1167,7 +1167,7 @@ TEST_F(
   const size_t offersBeforeIdleTicks = sched.offerEventsCount();
   for (int i = 0; i < 3; ++i) {
     Clock::advance(controllerFlags.allocation_interval);
-    Clock::settle();
+    drainIo();
   }
   EXPECT_EQ(offersBeforeIdleTicks, sched.offerEventsCount());
 
@@ -1200,22 +1200,48 @@ TEST_F(
       0.0));
   AWAIT_READY(run3);
   EXPECT_EQ(mv1::TASK_RUNNING, run3->state());
+  drainIo();
+
+  // Phase 4 (`G02-Bug-1` regression check): After reserving 100 more credits,
+  // available `llm_credits` is `50.0 < 100.0` (narrowed projection). Framework
+  // sends empty-`roles` `Call::SUPPRESS` ("suppress all roles"); refilling
+  // `llm_credits` from `50 -> 130 >= 100` (`projectedChanged == true`) must NOT
+  // revive the suppressed framework until `Call::REVIVE` is sent!
+  AWAIT_READY(sched.sendSuppress());
+  drainIo();
+  const size_t offersWhileSuppressedBeforeRefill = sched.offerEventsCount();
+  AWAIT_READY(creditPool.updateCapacity(350.0));
+  drainIo();
+  for (int i = 0; i < 3; ++i) {
+    Clock::advance(controllerFlags.allocation_interval);
+    drainIo();
+  }
+  const size_t unsolicitedSuppressedOffers =
+    sched.offerEventsCount() - offersWhileSuppressedBeforeRefill;
+  EXPECT_EQ(0u, unsolicitedSuppressedOffers);
+
+  Future<mv1::scheduler::Event::Offers> offersAfterRevive =
+    sched.nextOffersEvent();
+  AWAIT_READY(sched.sendRevive());
+  AWAIT_READY(offersAfterRevive);
 
   JSON::Object ev;
   ev.values["scenario_id"] = "S01";
   ev.values["phase2_cpu_only_offers"] = phase2CpuOnlyOffers;
   ev.values["phase3_refill_woke_cpu_node_without_clock_tick"] = true;
+  ev.values["phase4_unsolicited_offers_while_suppressed"] =
+    unsolicitedSuppressedOffers;
   maybeWriteG02Evidence("S01", ev);
 }
 
 
-// G02 S02 (`D2` — Multi-role DRF compute catch-up + remaining-horizon progress):
+// G02 S02 (`D2` — Multi-role DRF compute-share ordering + remaining-horizon progress):
 // Pure-compute `role_compute` holds 2 active tasks (`2/8 = 25%` compute share)
 // while `role_ext_a` and `role_ext_b` wait on `llm_slots` (`REUSABLE`).
-// - With `llm_slots = 2` (`== K_catchup = 2`): `role_ext_a` catches up to `25%`
-//   compute share (`2` tasks), conserving `<= 2` slots.
-// - Once `llm_slots` increases to `3` (`> K_catchup`), `role_ext_b` immediately
-//   receives a coordinated offer and runs its task (`1` task, `3/3` conserved).
+// - With `llm_slots = 2` and deterministic DRF `offerOrder` callback dispatch,
+//   both `0%`-share external roles receive 1 slot (`12.5%` share each, `2/2` conserved).
+// - Once `llm_slots` increases to `3`, the lower/tied external role (`12.5% < 25%`
+//   `role_compute`) immediately progresses (`2 + 1 = 3` slots conserved).
 TEST_F(
     ExternalResourceProviderSimTest,
     G02_S02_MultiRoleDrfComputeCatchupAndRemainingHorizonProgress)

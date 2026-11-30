@@ -766,9 +766,15 @@ void ExternalResourceCoordinator::syncFrameworkRoleGating(
                              lastGatedRoles_.at(framework->id()) != gated;
   lastGatedRoles_[framework->id()] = gated;
 
-  if (gatingChanged ||
-      ((projectedChanged || triggerWakeup) &&
-       gated.size() < framework->roles.size())) {
+  bool hasActiveUngatedRole = false;
+  foreach (const string& role, framework->roles) {
+    if (gated.count(role) == 0 && framework->suppressedRoles.count(role) == 0) {
+      hasActiveUngatedRole = true;
+      break;
+    }
+  }
+
+  if (gatingChanged || ((projectedChanged || triggerWakeup) && hasActiveUngatedRole)) {
     controller_->allocator->setExternalRoleGated(framework->id(), gated);
   }
 }
