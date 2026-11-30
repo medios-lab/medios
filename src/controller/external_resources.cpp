@@ -1779,18 +1779,86 @@ void ExternalResourceCoordinator::handleMessage(
 }
 
 
+namespace {
+
+string pendingExecutorKey(
+    const FrameworkID& frameworkId,
+    const NodeID& nodeId,
+    const ExecutorID& executorId)
+{
+  const string& fw = frameworkId.value();
+  const string& nd = nodeId.value();
+  const string& ex = executorId.value();
+  return stringify(fw.size()) + ":" + fw + ":" +
+         stringify(nd.size()) + ":" + nd + ":" + ex;
+}
+
+} // namespace {
+
+
+bool ExternalResourceCoordinator::hasPendingExecutor(
+    const FrameworkID& frameworkId,
+    const NodeID& nodeId,
+    const ExecutorID& executorId) const
+{
+  return pendingExecutors_.contains(
+      pendingExecutorKey(frameworkId, nodeId, executorId));
+}
+
+
+void ExternalResourceCoordinator::onExecutorDispatched(
+    const FrameworkID& frameworkId,
+    const NodeID& nodeId,
+    const ExecutorID& executorId)
+{
+  const string key = pendingExecutorKey(frameworkId, nodeId, executorId);
+  if (!pendingExecutors_.contains(key)) {
+    return;
+  }
+
+  PendingExecutorHold hold = std::move(pendingExecutors_.at(key));
+  pendingExecutors_.erase(key);
+
+  if (controller_->nodes.registered.contains(nodeId) &&
+      !hold.heldNodeResources.empty()) {
+    controller_->allocator->recoverResources(
+        frameworkId,
+        nodeId,
+        hold.heldNodeResources,
+        None(),
+        true);
+  }
+}
+
+
 void ExternalResourceCoordinator::startPendingLaunch(
     Framework* framework,
     Node* node,
     const TaskInfo& task,
-    bool launchExecutor,
-    bool executorAddedToNode,
+    bool holdsPendingExecutor,
+    const Resources& heldExecutorNodeResources,
     const Resources& nodeConsumed,
     const Resources& reusableExternalConsumed)
 {
   CHECK_NOTNULL(framework);
   CHECK_NOTNULL(node);
   CHECK_NOTNULL(manager_.get());
+
+  if (holdsPendingExecutor && task.has_executor()) {
+    const string key = pendingExecutorKey(
+        framework->id(), node->id, task.executor().executor_id());
+    if (pendingExecutors_.contains(key)) {
+      pendingExecutors_.at(key).refCount++;
+    } else {
+      PendingExecutorHold hold;
+      hold.frameworkId = framework->id();
+      hold.nodeId = node->id;
+      hold.executorId = task.executor().executor_id();
+      hold.heldNodeResources = heldExecutorNodeResources;
+      hold.refCount = 1;
+      pendingExecutors_.put(key, std::move(hold));
+    }
+  }
 
   hashmap<ResourceProviderID, Resources> slicesByProvider;
   foreach (const Resource& resource, task.resources()) {
@@ -1833,8 +1901,7 @@ void ExternalResourceCoordinator::startPendingLaunch(
     stringify(fwVal.size()) + ":" + fwVal + ":" +
     stringify(taskVal.size()) + ":" + taskVal + ":" +
     id::UUID::random().toString();
-  launch.launchExecutor = launchExecutor;
-  launch.executorAddedToNode = executorAddedToNode;
+  launch.holdsPendingExecutor = holdsPendingExecutor;
   launch.nodeConsumed = nodeConsumed;
   launch.reusableExternalConsumed = reusableExternalConsumed;
 
@@ -1976,8 +2043,11 @@ void ExternalResourceCoordinator::onClaimStatus(
     const OperationStatus& status,
     const Option<UUID>& statusUuid)
 {
-  if (!protobuf::isTerminalState(status.state()) ||
-      !opToLaunchId_.contains(operationUuid)) {
+  const bool resolved =
+    protobuf::isTerminalState(status.state()) ||
+    status.state() == OPERATION_UNKNOWN;
+
+  if (!resolved || !opToLaunchId_.contains(operationUuid)) {
     return;
   }
 
@@ -2165,6 +2235,19 @@ void ExternalResourceCoordinator::onClaimStatus(
     ensureCommandEnv(&launchTask, "MEDIOS_ERP_ACCOUNTING_EPOCH", committedEpoch);
   }
 
+  bool dispatchLaunchExecutor = true;
+  if (launch.task.has_executor()) {
+    const ExecutorID& executorId = launch.task.executor().executor_id();
+    dispatchLaunchExecutor = controller_->isLaunchExecutor(
+        executorId, framework, node);
+    if (dispatchLaunchExecutor) {
+      controller_->addExecutor(launch.task.executor(), framework, node);
+      pendingExecutors_.erase(
+          pendingExecutorKey(launch.frameworkId, launch.nodeId, executorId));
+    }
+  }
+  launch.holdsPendingExecutor = false;
+
   controller_->addTask(launchTask, framework, node);
 
   RunTaskMessage message;
@@ -2186,7 +2269,7 @@ void ExternalResourceCoordinator::onClaimStatus(
 
   message.set_pid(framework->pid().getOrElse(UPID()));
   message.mutable_task()->MergeFrom(launchTask);
-  message.set_launch_executor(launch.launchExecutor);
+  message.set_launch_executor(dispatchLaunchExecutor);
 
   if (HookManager::hooksAvailable()) {
     *message.mutable_task()->mutable_labels() =
@@ -2330,59 +2413,50 @@ void ExternalResourceCoordinator::rollbackHeldComputeAndReusable(
           true);
       launch->nodeConsumed = Resources();
     }
+  }
 
-    if (launch->executorAddedToNode && launch->task.has_executor()) {
-      launch->executorAddedToNode = false;
-      releaseOrTransferPendingExecutor(
-          node,
-          launch->frameworkId,
-          launch->task.executor().executor_id(),
-          launch->launchId);
-    }
+  if (launch->holdsPendingExecutor && launch->task.has_executor()) {
+    launch->holdsPendingExecutor = false;
+    releasePendingExecutorHold(
+        node,
+        launch->frameworkId,
+        launch->nodeId,
+        launch->task.executor().executor_id());
+  }
 
+  if (node != nullptr) {
     controller_->checkAndTransitionDrainingNode(node);
   }
 }
 
 
-void ExternalResourceCoordinator::releaseOrTransferPendingExecutor(
+void ExternalResourceCoordinator::releasePendingExecutorHold(
     Node* node,
     const FrameworkID& frameworkId,
-    const ExecutorID& executorId,
-    uint64_t excludingLaunchId)
+    const NodeID& nodeId,
+    const ExecutorID& executorId)
 {
-  CHECK_NOTNULL(node);
-
-  if (!node->hasExecutor(frameworkId, executorId)) {
+  const string key = pendingExecutorKey(frameworkId, nodeId, executorId);
+  if (!pendingExecutors_.contains(key)) {
     return;
   }
 
-  foreachvalue (PendingLaunch& sibling, pendingLaunches_) {
-    if (sibling.launchId != excludingLaunchId &&
-        !sibling.aborted &&
-        sibling.frameworkId == frameworkId &&
-        sibling.nodeId == node->id &&
-        sibling.task.has_executor() &&
-        sibling.task.executor().executor_id() == executorId) {
-      sibling.launchExecutor = true;
-      sibling.executorAddedToNode = true;
-      return;
-    }
+  PendingExecutorHold& hold = pendingExecutors_.at(key);
+  if (hold.refCount > 1) {
+    hold.refCount--;
+    return;
   }
 
-  bool usedByActiveTask = false;
-  if (node->tasks.contains(frameworkId)) {
-    foreachvalue (Task* activeTask, node->tasks.at(frameworkId)) {
-      if (activeTask->has_executor_id() &&
-          activeTask->executor_id() == executorId) {
-        usedByActiveTask = true;
-        break;
-      }
-    }
-  }
+  Resources toRecover = std::move(hold.heldNodeResources);
+  pendingExecutors_.erase(key);
 
-  if (!usedByActiveTask) {
-    controller_->removeExecutor(node, frameworkId, executorId);
+  if (node != nullptr && !toRecover.empty()) {
+    controller_->allocator->recoverResources(
+        frameworkId,
+        nodeId,
+        toRecover,
+        None(),
+        true);
   }
 }
 

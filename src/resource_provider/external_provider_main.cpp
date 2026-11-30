@@ -22,6 +22,7 @@
 // for usage settlement and capacity management.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -390,11 +391,128 @@ public:
         self(), &Self::_rollover, newEpoch, newGrossCapacity);
   }
 
+  Try<Nothing> loadCheckpoint()
+  {
+    if (!os::exists(stateFilePath_)) {
+      return Nothing();
+    }
+
+    Try<string> raw = os::read(stateFilePath_);
+    if (raw.isError()) {
+      return Error(
+          "Failed to read pool checkpoint '" + stateFilePath_ + "': " +
+          raw.error());
+    }
+
+    Try<JSON::Object> obj = JSON::parse<JSON::Object>(raw.get());
+    if (obj.isError()) {
+      return Error(
+          "Failed to parse pool checkpoint '" + stateFilePath_ + "': " +
+          obj.error());
+    }
+
+    if (obj->values.count("provider_id") > 0) {
+      Result<JSON::String> providerId = obj->at<JSON::String>("provider_id");
+      if (!providerId.isSome()) {
+        return Error(
+            "Invalid 'provider_id' field in pool checkpoint '" +
+            stateFilePath_ + "'");
+      }
+      if (!providerId->value.empty()) {
+        info_.mutable_id()->set_value(providerId->value);
+      }
+    }
+
+    if (obj->values.count("gross_capacity") > 0) {
+      Result<JSON::Number> cap = obj->at<JSON::Number>("gross_capacity");
+      if (!cap.isSome()) {
+        return Error(
+            "Invalid 'gross_capacity' field in pool checkpoint '" +
+            stateFilePath_ + "'");
+      }
+      const double capVal = cap->as<double>();
+      if (!std::isfinite(capVal) || capVal < 0.0) {
+        return Error(
+            "Out-of-range 'gross_capacity' in pool checkpoint '" +
+            stateFilePath_ + "'");
+      }
+      ledger_.setGrossCapacity(capVal);
+    }
+
+    if (obj->values.count("accounting_epoch") > 0) {
+      Result<JSON::String> savedEpoch =
+        obj->at<JSON::String>("accounting_epoch");
+      if (!savedEpoch.isSome()) {
+        return Error(
+            "Invalid 'accounting_epoch' field in pool checkpoint '" +
+            stateFilePath_ + "'");
+      }
+      if (!savedEpoch->value.empty()) {
+        ledger_.setEpoch(savedEpoch->value);
+        info_.mutable_external()->set_accounting_epoch(savedEpoch->value);
+      }
+    }
+
+    if (obj->values.count("claims") > 0) {
+      Result<JSON::Array> savedClaims = obj->at<JSON::Array>("claims");
+      if (!savedClaims.isSome()) {
+        return Error(
+            "Invalid 'claims' field in pool checkpoint '" + stateFilePath_ +
+            "'");
+      }
+      foreach (const JSON::Value& item, savedClaims->values) {
+        if (!item.is<JSON::Object>()) {
+          return Error(
+              "Invalid claim entry in pool checkpoint '" + stateFilePath_ +
+              "'");
+        }
+      }
+      ledger_.loadJsonArray(savedClaims.get());
+    }
+
+    if (obj->values.count("unacked_operations") > 0) {
+      Result<JSON::Array> savedOps =
+        obj->at<JSON::Array>("unacked_operations");
+      if (!savedOps.isSome()) {
+        return Error(
+            "Invalid 'unacked_operations' field in pool checkpoint '" +
+            stateFilePath_ + "'");
+      }
+      foreach (const JSON::Value& item, savedOps->values) {
+        if (!item.is<JSON::Object>()) {
+          return Error(
+              "Invalid operation entry in pool checkpoint '" + stateFilePath_ +
+              "'");
+        }
+        Try<Operation> parsedOp =
+          ::protobuf::parse<Operation>(item.as<JSON::Object>());
+        if (parsedOp.isError()) {
+          return Error(
+              "Failed to parse unacked operation in pool checkpoint '" +
+              stateFilePath_ + "': " + parsedOp.error());
+        }
+        if (!parsedOp->has_uuid()) {
+          return Error(
+              "Missing uuid on unacked operation in pool checkpoint '" +
+              stateFilePath_ + "'");
+        }
+        Try<id::UUID> parsedUuid =
+          id::UUID::fromBytes(parsedOp->uuid().value());
+        if (parsedUuid.isError()) {
+          return Error(
+              "Invalid uuid on unacked operation in pool checkpoint '" +
+              stateFilePath_ + "': " + parsedUuid.error());
+        }
+        unackedOps_.put(parsedUuid.get(), std::move(parsedOp.get()));
+      }
+    }
+
+    return Nothing();
+  }
+
 protected:
   void initialize() override
   {
-    loadCheckpoint();
-
     driver_.reset(new Driver(
         Owned<EndpointDetector>(new ConstantEndpointDetector(controllerRpUrl_)),
         contentType_,
@@ -419,48 +537,6 @@ private:
     return ledger_.available();
   }
 
-  void loadCheckpoint()
-  {
-    if (!os::exists(stateFilePath_)) {
-      return;
-    }
-
-    Try<string> raw = os::read(stateFilePath_);
-    if (raw.isError()) {
-      LOG(WARNING) << "Failed to read pool checkpoint '" << stateFilePath_
-                   << "': " << raw.error();
-      return;
-    }
-
-    Try<JSON::Object> obj = JSON::parse<JSON::Object>(raw.get());
-    if (obj.isError()) {
-      LOG(WARNING) << "Failed to parse pool checkpoint '" << stateFilePath_
-                   << "': " << obj.error();
-      return;
-    }
-
-    Result<JSON::String> providerId = obj->at<JSON::String>("provider_id");
-    if (providerId.isSome() && !providerId->value.empty()) {
-      info_.mutable_id()->set_value(providerId->value);
-    }
-
-    Result<JSON::Number> cap = obj->at<JSON::Number>("gross_capacity");
-    if (cap.isSome()) {
-      ledger_.setGrossCapacity(cap->as<double>());
-    }
-
-    Result<JSON::String> savedEpoch = obj->at<JSON::String>("accounting_epoch");
-    if (savedEpoch.isSome() && !savedEpoch->value.empty()) {
-      ledger_.setEpoch(savedEpoch->value);
-      info_.mutable_external()->set_accounting_epoch(savedEpoch->value);
-    }
-
-    Result<JSON::Array> savedClaims = obj->at<JSON::Array>("claims");
-    if (savedClaims.isSome()) {
-      ledger_.loadJsonArray(savedClaims.get());
-    }
-  }
-
   Try<Nothing> saveCheckpoint() const
   {
     JSON::Object root;
@@ -474,6 +550,11 @@ private:
       root.values["accounting_epoch"] = ledger_.epoch().get();
     }
     root.values["claims"] = ledger_.toJsonArray();
+    JSON::Array unackedArr;
+    foreachvalue (const Operation& op, unackedOps_) {
+      unackedArr.values.push_back(JSON::protobuf(op));
+    }
+    root.values["unacked_operations"] = std::move(unackedArr);
 
     const string tmpPath = stateFilePath_ + ".tmp";
     Try<Nothing> written = os::write(tmpPath, stringify(root));
@@ -623,8 +704,13 @@ private:
         case Event::ACKNOWLEDGE_OPERATION_STATUS: {
           Try<id::UUID> opUuid = id::UUID::fromBytes(
               event.acknowledge_operation_status().operation_uuid().value());
-          if (opUuid.isSome()) {
+          if (opUuid.isSome() && unackedOps_.contains(opUuid.get())) {
             unackedOps_.erase(opUuid.get());
+            Try<Nothing> saved = saveCheckpoint();
+            if (saved.isError()) {
+              LOG(WARNING) << "Failed to persist operation ack for pool '"
+                           << config_.name << "': " << saved.error();
+            }
           }
           break;
         }
@@ -694,6 +780,9 @@ private:
 
     OperationState resultState = OperationState::OPERATION_FINISHED;
     string errMessage;
+    bool committedNew = false;
+    string committedClaimId;
+    string committedEpoch;
 
     if (opInfo.type() == Offer::Operation::RESERVE_CONSUMABLE) {
       const auto& reserve = opInfo.reserve_consumable();
@@ -712,12 +801,9 @@ private:
       switch (outcome.status) {
         case ExternalConsumableLedger::ReserveStatus::COMMITTED_NEW: {
           resourceVersion_ = id::UUID::random();
-          Try<Nothing> saved = saveCheckpoint();
-          if (saved.isError()) {
-            ledger_.eraseClaim(opEpoch, claimId);
-            resultState = OperationState::OPERATION_FAILED;
-            errMessage = "Checkpoint write failed: " + saved.error();
-          }
+          committedNew = true;
+          committedClaimId = claimId;
+          committedEpoch = opEpoch;
           break;
         }
         case ExternalConsumableLedger::ReserveStatus::COMMITTED_IDEMPOTENT:
@@ -738,7 +824,6 @@ private:
         : None();
       if (ledger_.release(release.claim_id(), opEpoch)) {
         resourceVersion_ = id::UUID::random();
-        saveCheckpoint();
       }
     } else {
       resultState = OperationState::OPERATION_UNSUPPORTED;
@@ -764,6 +849,23 @@ private:
     record.add_statuses()->CopyFrom(*latest);
 
     unackedOps_.put(opUuid.get(), record);
+
+    Try<Nothing> saved = saveCheckpoint();
+    if (saved.isError()) {
+      if (committedNew) {
+        ledger_.eraseClaim(committedEpoch, committedClaimId);
+        resultState = OperationState::OPERATION_FAILED;
+        errMessage = "Checkpoint write failed: " + saved.error();
+        latest->set_state(resultState);
+        latest->set_message(errMessage);
+        record.mutable_statuses(0)->CopyFrom(*latest);
+        unackedOps_.put(opUuid.get(), record);
+      } else {
+        LOG(WARNING) << "Failed to persist unacked operation checkpoint for "
+                        "pool '"
+                     << config_.name << "': " << saved.error();
+      }
+    }
 
     if (resultState == OperationState::OPERATION_FINISHED) {
       sendUpdateState();
@@ -1139,9 +1241,18 @@ int main(int argc, char** argv)
         flags.work_dir.get(),
         wireContentType,
         authToken);
+    Try<Nothing> loaded = actor->loadCheckpoint();
+    if (loaded.isError()) {
+      cerr << "Failed to load checkpoint for pool '" << cfg.name
+           << "': " << loaded.error() << endl;
+      return EXIT_FAILURE;
+    }
     poolMap.put(cfg.name, actor.get());
-    process::spawn(actor.get());
     ownedPools.push_back(std::move(actor));
+  }
+
+  for (auto& actor : ownedPools) {
+    process::spawn(actor.get());
   }
 
   ProviderControlProcess control(poolMap);

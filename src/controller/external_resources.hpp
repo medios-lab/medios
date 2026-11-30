@@ -155,13 +155,21 @@ public:
       const FrameworkID& frameworkId,
       const TaskID& taskId) const;
   bool hasPendingLaunchesOnNode(const NodeID& nodeId) const;
+  bool hasPendingExecutor(
+      const FrameworkID& frameworkId,
+      const NodeID& nodeId,
+      const ExecutorID& executorId) const;
+  void onExecutorDispatched(
+      const FrameworkID& frameworkId,
+      const NodeID& nodeId,
+      const ExecutorID& executorId);
 
   void startPendingLaunch(
       Framework* framework,
       Node* node,
       const TaskInfo& task,
-      bool launchExecutor,
-      bool executorAddedToNode,
+      bool holdsPendingExecutor,
+      const Resources& heldExecutorNodeResources,
       const Resources& nodeConsumed,
       const Resources& reusableExternalConsumed);
 
@@ -229,14 +237,22 @@ private:
     NodeID nodeId;
     TaskInfo task;
     std::string claimId;
-    bool launchExecutor = false;
-    bool executorAddedToNode = false;
+    bool holdsPendingExecutor = false;
     Resources nodeConsumed;
     Resources reusableExternalConsumed;
     std::vector<RequiredPoolSlice> consumableSlices;
     size_t nextSliceIndex = 0;
     bool aborted = false;
     bool dispatched = false;
+  };
+
+  struct PendingExecutorHold
+  {
+    FrameworkID frameworkId;
+    NodeID nodeId;
+    ExecutorID executorId;
+    Resources heldNodeResources;
+    size_t refCount = 0;
   };
 
   Resources computeOfferable(const PoolState& pool) const;
@@ -277,11 +293,11 @@ private:
       const std::string& claimId,
       const Option<std::string>& accountingEpoch);
   void rollbackHeldComputeAndReusable(PendingLaunch* launch);
-  void releaseOrTransferPendingExecutor(
+  void releasePendingExecutorHold(
       Node* node,
       const FrameworkID& frameworkId,
-      const ExecutorID& executorId,
-      uint64_t excludingLaunchId);
+      const NodeID& nodeId,
+      const ExecutorID& executorId);
 
   Controller* const controller_;
   process::Owned<ResourceProviderManager> manager_;
@@ -301,6 +317,7 @@ private:
 
   uint64_t nextLaunchId_ = 1;
   hashmap<uint64_t, PendingLaunch> pendingLaunches_;
+  hashmap<std::string, PendingExecutorHold> pendingExecutors_;
   hashmap<UUID, uint64_t> opToLaunchId_;
 
   hashmap<FrameworkID, std::set<std::string>> lastGatedRoles_;

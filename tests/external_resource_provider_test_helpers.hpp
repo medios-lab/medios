@@ -329,6 +329,12 @@ public:
         frameworkId);
   }
 
+  process::Future<Nothing> sendUnknownOperationStatus(const mv1::UUID& opUuid)
+  {
+    return process::dispatch(
+        self(), &Self::_sendUnknownOperationStatus, opUuid);
+  }
+
   bool acceptsControllerId(const std::string& candidateControllerId)
   {
     return process::dispatch(
@@ -539,6 +545,23 @@ private:
     op.add_statuses()->CopyFrom(*status);
 
     unackedOps_.put(opUuid, op);
+    return Nothing();
+  }
+
+  Nothing _sendUnknownOperationStatus(const mv1::UUID& opUuid)
+  {
+    mv1::resource_provider::Call call;
+    call.set_type(mv1::resource_provider::Call::UPDATE_OPERATION_STATUS);
+    call.mutable_resource_provider_id()->CopyFrom(info_.id());
+    auto* update = call.mutable_update_operation_status();
+    update->mutable_operation_uuid()->CopyFrom(opUuid);
+
+    mv1::OperationStatus* unknown = update->mutable_status();
+    unknown->set_state(mv1::OPERATION_UNKNOWN);
+    unknown->mutable_resource_provider_id()->CopyFrom(info_.id());
+    update->mutable_latest_status()->CopyFrom(*unknown);
+
+    driver_->send(call);
     return Nothing();
   }
 
@@ -1373,6 +1396,27 @@ public:
         refuseSeconds);
   }
 
+  process::Future<Nothing> sendAcceptTaskWithExecutor(
+      const std::vector<mv1::OfferID>& offerIds,
+      const mv1::NodeID& nodeId,
+      const std::string& taskId,
+      const mv1::Resources& taskResources,
+      const std::string& executorId,
+      const mv1::Resources& executorResources,
+      double refuseSeconds = 0.0)
+  {
+    return process::dispatch(
+        self(),
+        &Self::_sendAcceptTaskWithExecutor,
+        offerIds,
+        nodeId,
+        taskId,
+        taskResources,
+        executorId,
+        executorResources,
+        refuseSeconds);
+  }
+
   process::Future<Nothing> sendDecline(
       const std::vector<mv1::OfferID>& offerIds,
       double refuseSeconds = 0.0)
@@ -1477,6 +1521,48 @@ private:
     execInfo->mutable_executor_id()->set_value(
         cfg_.executorId.getOrElse("exec-" + cfg_.name));
     execInfo->mutable_framework_id()->CopyFrom(frameworkInfo_.id());
+
+    mv1::scheduler::Call call;
+    call.set_type(mv1::scheduler::Call::ACCEPT);
+    call.mutable_framework_id()->CopyFrom(frameworkInfo_.id());
+    auto* accept = call.mutable_accept();
+    for (const mv1::OfferID& id : offerIds) {
+      accept->add_offer_ids()->CopyFrom(id);
+    }
+    mv1::Offer::Operation* op = accept->add_operations();
+    op->set_type(mv1::Offer::Operation::LAUNCH);
+    op->mutable_launch()->add_task_infos()->CopyFrom(task);
+    call.mutable_accept()->mutable_filters()->set_refuse_seconds(refuseSeconds);
+    ++launchedCount_;
+    medios_->send(call);
+    return Nothing();
+  }
+
+  Nothing _sendAcceptTaskWithExecutor(
+      const std::vector<mv1::OfferID>& offerIds,
+      const mv1::NodeID& nodeId,
+      const std::string& taskId,
+      const mv1::Resources& taskResources,
+      const std::string& executorId,
+      const mv1::Resources& executorResources,
+      double refuseSeconds)
+  {
+    mv1::TaskInfo task;
+    task.set_name(taskId);
+    task.mutable_task_id()->set_value(taskId);
+    task.mutable_node_id()->CopyFrom(nodeId);
+    task.set_principal("run:" + cfg_.name);
+    task.mutable_resources()->CopyFrom(
+        static_cast<const google::protobuf::RepeatedPtrField<mv1::Resource>&>(
+            taskResources));
+
+    mv1::ExecutorInfo* execInfo = task.mutable_executor();
+    execInfo->CopyFrom(evolve(DEFAULT_EXECUTOR_INFO));
+    execInfo->mutable_executor_id()->set_value(executorId);
+    execInfo->mutable_framework_id()->CopyFrom(frameworkInfo_.id());
+    execInfo->mutable_resources()->CopyFrom(
+        static_cast<const google::protobuf::RepeatedPtrField<mv1::Resource>&>(
+            executorResources));
 
     mv1::scheduler::Call call;
     call.set_type(mv1::scheduler::Call::ACCEPT);

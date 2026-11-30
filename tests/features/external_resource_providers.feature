@@ -60,3 +60,34 @@ Feature: Coordinated External Resource Providers (v2)
     When "llm-credit-pool" rolls over to "epoch-2" with 1000 fresh "llm_credits"
     Then only the "llm-credit-pool" offer is rescinded while "llm-concurrency-pool" state and version remain intact
     And subsequent tasks reserve and settle cleanly under "epoch-2"
+
+  Scenario: Corrupt or unreadable provider checkpoint aborts startup without resetting state (P9)
+    Given an existing pool checkpoint file "<pool>.json" containing corrupt JSON or invalid field types
+    When "medios-external-provider" starts against that work directory
+    Then startup fails with a nonzero exit code before subscribing to the controller
+    And the provider never registers with an empty provider_id or reset capacity
+
+  Scenario: Provider restart before operation ACK preserves outcome and reconciled OPERATION_UNKNOWN fails closed (P4, P9)
+    Given a pending consumable launch awaiting RESERVE_CONSUMABLE on "llm-credit-pool"
+    When "medios-external-provider" commits the ledger claim, persists the unacked operation, and restarts before receiving ACKNOWLEDGE_OPERATION_STATUS
+    Then on reconnect and reconciliation the provider reports the persisted OPERATION_FINISHED status and the task dispatches cleanly
+    When instead APPLY_OPERATION is lost before the provider commits and reconciliation returns OPERATION_UNKNOWN
+    Then the controller aborts the pending launch, compensates held node compute, reusable slices, and prior committed claims, and emits TASK_DROPPED
+
+  Scenario: Deferred custom executor registration across pending consumable claims preserves launch ordering (P4)
+    Given a framework submitting Task 1 (consumable claim pending) and Task 2 (immediate compute) sharing a brand-new custom ExecutorInfo
+    When Task 2 dispatches before Task 1's consumable reservation resolves
+    Then Task 2 registers the executor and dispatches with launch_executor=true
+    And Task 1 attaches to the already-registered executor with launch_executor=false once its claim finishes
+    And if all pending launches for an unlaunched custom executor abort before dispatch, the held executor node resources are recovered to the allocator
+
+  Scenario: Unqualified CLI external resource pairing respects pool required node attributes (P1, P2)
+    Given an OFFERS event containing Node 1 with "zone=us-east", Node 2 with "zone=us-west", and an external pool requiring "zone=us-west"
+    When "medios-execute" runs with unqualified "--external_resources"
+    Then it compares non-metadata external offer attributes against each node offer and pairs the pool with Node 2 instead of Node 1
+
+  Scenario: Duplicate terminal status updates never trigger premature teardown in multi-task CLI runs
+    Given "medios-execute" running with "--task_count=2" where task-1 and task-2 are active
+    When task-1 delivers a terminal TASK_FINISHED update twice due to at-least-once retransmission while task-2 is still TASK_RUNNING
+    Then both terminal updates are acknowledged
+    And the framework does not send TEARDOWN until task-2 also reaches a terminal state

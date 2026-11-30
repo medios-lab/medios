@@ -5164,22 +5164,41 @@ void Controller::_accept(
           {
             Resources consumed;
             bool launchExecutor = true;
-            bool executorAddedToNode = false;
+            bool holdsPendingExecutor = false;
+            Resources heldExecutorNodeResources;
+
+            const Resources taskResources = task.resources();
+            const bool isConsumableLaunch =
+              externalResources->hasConsumableResources(taskResources);
 
             if (task.has_executor()) {
               launchExecutor = isLaunchExecutor(
                   task.executor().executor_id(), framework, node);
 
               // Controller tracks the new executor only if the task is not a
-              // command task.
+              // command task. For consumable launches, defer `addExecutor`
+              // until actual task dispatch so a faster sibling task sharing
+              // the same executor can create it on the node first.
               if (launchExecutor) {
-                addExecutor(task.executor(), framework, node);
-                executorAddedToNode = true;
-                consumed += task.executor().resources();
+                if (isConsumableLaunch) {
+                  holdsPendingExecutor = true;
+                  if (!externalResources->hasPendingExecutor(
+                          framework->id(),
+                          node->id,
+                          task.executor().executor_id())) {
+                    consumed += task.executor().resources();
+                    heldExecutorNodeResources =
+                      filterNodeResources(task.executor().resources());
+                  }
+                } else {
+                  addExecutor(task.executor(), framework, node);
+                  consumed += task.executor().resources();
+                  externalResources->onExecutorDispatched(
+                      framework->id(), node->id, task.executor().executor_id());
+                }
               }
             }
 
-            const Resources taskResources = task.resources();
             consumed += taskResources;
 
             CHECK(available.contains(consumed))
@@ -5211,7 +5230,7 @@ void Controller::_accept(
             remainingResources -= consumed;
             launchResources += filterNodeResources(consumed);
 
-            if (externalResources->hasConsumableResources(taskResources)) {
+            if (isConsumableLaunch) {
               const Resources reusableSlice = taskResources.filter(
                   [this](const Resource& r) {
                     return r.has_provider_id() &&
@@ -5223,8 +5242,8 @@ void Controller::_accept(
                   framework,
                   node,
                   task,
-                  launchExecutor,
-                  executorAddedToNode,
+                  holdsPendingExecutor,
+                  heldExecutorNodeResources,
                   filterNodeResources(taskResources),
                   reusableSlice);
               continue;

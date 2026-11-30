@@ -2242,6 +2242,372 @@ TEST_F(
   maybeWriteG02Evidence("S06", ev);
 }
 
+
+// PR #60 C2 (BDD: reconciled OPERATION_UNKNOWN fails closed with P4
+// compensation rather than stranding PendingLaunch compute/reusable slices).
+TEST_F(
+    ExternalResourceProviderSimTest,
+    PR60_C2_ReconciledOperationUnknownCompensatesAndDropsTask)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID exId = createExecutorId("exec-c2");
+  MockExecutor exec(exId);
+  TestContainerizer containerizer({{exId, &exec}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:1;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  size_t dispatchedCount = 0;
+  EXPECT_CALL(exec, registered(_, _, _, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(exec, launchTask(_, _))
+    .WillRepeatedly(testing::Invoke(
+        [&dispatchedCount](ExecutorDriver*, const TaskInfo&) {
+          ++dispatchedCount;
+        }));
+  EXPECT_CALL(exec, shutdown(_)).Times(AtMost(2));
+
+  SimExternalPool poolSlots(
+      "c2-slot-pool",
+      "llm_slots",
+      mv1::ResourceProviderInfo::ExternalInfo::REUSABLE,
+      1.0,
+      None());
+  SimExternalPool poolCredits(
+      "c2-credit-pool",
+      "llm_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      100.0,
+      string("c2-epoch-1"));
+  ScopedProcess<SimExternalPool> guardSlots(&poolSlots);
+  ScopedProcess<SimExternalPool> guardCredits(&poolCredits);
+  poolSlots.connectTo(controller.get()->pid);
+  poolCredits.connectTo(controller.get()->pid);
+  Future<mv1::ResourceProviderID> pidSlotsFut = poolSlots.subscribed();
+  Future<mv1::ResourceProviderID> pidCreditsFut = poolCredits.subscribed();
+  AWAIT_READY(pidSlotsFut);
+  AWAIT_READY(pidCreditsFut);
+  const string pidSlots = pidSlotsFut->value();
+  const string pidCredits = pidCreditsFut->value();
+  Clock::settle();
+
+  ProgrammableExternalScheduler::Config cfg;
+  cfg.name = "fw-c2";
+  cfg.executorId = "exec-c2";
+  cfg.externalResourceNames = {"llm_slots", "llm_credits"};
+  cfg.minAllocatableDisjuncts = {
+      {{"cpus", 1.0}, {"llm_slots", 1.0}, {"llm_credits", 50.0}}};
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+  ProgrammableExternalScheduler sched(controllerAddr, cfg);
+  ScopedProcess<ProgrammableExternalScheduler> schedGuard(&sched);
+  AWAIT_READY(sched.subscribed());
+  Clock::settle();
+
+  Future<mv1::scheduler::Event::Offers> offers1 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers1);
+
+  const mv1::Offer* n1 = nullptr;
+  const mv1::Offer* s1 = nullptr;
+  const mv1::Offer* c1 = nullptr;
+  for (const mv1::Offer& o : offers1->offers()) {
+    if (o.has_node_id()) {
+      n1 = &o;
+    } else if (
+        extractOfferTextAttr(o, "medios.erp.provider_name") ==
+        Option<string>("c2-slot-pool")) {
+      s1 = &o;
+    } else {
+      c1 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, n1);
+  ASSERT_NE(nullptr, s1);
+  ASSERT_NE(nullptr, c1);
+
+  // Hold APPLY_OPERATION so the credit provider never commits it (simulating
+  // an APPLY_OPERATION lost before commit across a provider restart).
+  AWAIT_READY(poolCredits.setHoldApply(true));
+  Future<mv1::resource_provider::Event::ApplyOperation> heldApply =
+    poolCredits.waitForHeldApply();
+
+  Future<mv1::TaskStatus> dropped = sched.nextStatus();
+  Future<mv1::scheduler::Event::Offers> recoveredOffers =
+    sched.nextOffersEvent();
+
+  AWAIT_READY(sched.sendAcceptTask(
+      {n1->id(), s1->id(), c1->id()},
+      n1->node_id(),
+      "c2-unknown-task",
+      carveTaskBundle(
+          *n1,
+          {s1, c1},
+          {{"cpus", 1.0}},
+          {{"llm_slots", pidSlots, 1.0}, {"llm_credits", pidCredits, 50.0}}),
+      0.0));
+
+  AWAIT_READY(heldApply);
+
+  // Provider reconciles the lost operation as OPERATION_UNKNOWN.
+  AWAIT_READY(
+      poolCredits.sendUnknownOperationStatus(heldApply->operation_uuid()));
+
+  // Controller must fail closed: emit TASK_DROPPED, never dispatch the task,
+  // and recover both node CPUs and reusable llm_slots for a fresh offer batch.
+  AWAIT_READY(dropped);
+  EXPECT_EQ(mv1::TASK_DROPPED, dropped->state());
+  EXPECT_EQ(mv1::TaskStatus::REASON_RESOURCES_UNKNOWN, dropped->reason());
+  EXPECT_EQ(0u, dispatchedCount);
+
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(recoveredOffers);
+  EXPECT_GE(recoveredOffers->offers_size(), 3);
+}
+
+
+// PR #60 C3 (BDD: deferred custom executor registration across pending
+// consumable claims preserves launch ordering and recovers executor resources
+// when all pending launches for an unlaunched executor abort).
+TEST_F(
+    ExternalResourceProviderSimTest,
+    PR60_C3_DeferredCustomExecutorOrderingAcrossPendingConsumableLaunch)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID exShared = createExecutorId("exec-c3-shared");
+  const ExecutorID exAbort = createExecutorId("exec-c3-abort");
+  MockExecutor mockShared(exShared);
+  MockExecutor mockAbort(exAbort);
+  TestContainerizer containerizer({{exShared, &mockShared}, {exAbort, &mockAbort}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  vector<string> launchedOrder;
+  EXPECT_CALL(mockShared, registered(_, _, _, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(mockShared, launchTask(_, _))
+    .WillRepeatedly(testing::Invoke(
+        [&launchedOrder](ExecutorDriver* driver, const TaskInfo& task) {
+          launchedOrder.push_back(task.task_id().value());
+          TaskStatus running;
+          running.mutable_task_id()->CopyFrom(task.task_id());
+          running.set_state(TASK_RUNNING);
+          driver->sendStatusUpdate(running);
+        }));
+  EXPECT_CALL(mockShared, shutdown(_)).Times(AtMost(2));
+  EXPECT_CALL(mockAbort, registered(_, _, _, _)).Times(0);
+  EXPECT_CALL(mockAbort, launchTask(_, _)).Times(0);
+  EXPECT_CALL(mockAbort, shutdown(_)).Times(0);
+
+  SimExternalPool poolCredits(
+      "c3-credit-pool",
+      "llm_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      200.0,
+      string("c3-epoch-1"));
+  ScopedProcess<SimExternalPool> guardCredits(&poolCredits);
+  poolCredits.connectTo(controller.get()->pid);
+  Future<mv1::ResourceProviderID> pidCreditsFut = poolCredits.subscribed();
+  AWAIT_READY(pidCreditsFut);
+  const string pidCredits = pidCreditsFut->value();
+  Clock::settle();
+
+  ProgrammableExternalScheduler::Config cfg;
+  cfg.name = "fw-c3";
+  cfg.executorId = "exec-c3-shared";
+  cfg.externalResourceNames = {"llm_credits"};
+  cfg.minAllocatableDisjuncts = {{{"cpus", 1.0}}};
+
+  const string controllerAddr = stringify(controller.get()->pid.address);
+  ProgrammableExternalScheduler sched(controllerAddr, cfg);
+  ScopedProcess<ProgrammableExternalScheduler> schedGuard(&sched);
+  AWAIT_READY(sched.subscribed());
+  Clock::settle();
+
+  Future<mv1::scheduler::Event::Offers> offers1 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers1);
+
+  const mv1::Offer* n1 = nullptr;
+  const mv1::Offer* c1 = nullptr;
+  for (const mv1::Offer& o : offers1->offers()) {
+    if (o.has_node_id()) {
+      n1 = &o;
+    } else {
+      c1 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, n1);
+  ASSERT_NE(nullptr, c1);
+
+  // Hold Task 1's consumable claim so Task 1 stays parked in PendingLaunch.
+  AWAIT_READY(poolCredits.setHoldApply(true));
+  Future<mv1::resource_provider::Event::ApplyOperation> heldTask1 =
+    poolCredits.waitForHeldApply();
+
+  const mv1::Resources execRes =
+    carveTaskBundle(*n1, {}, {{"cpus", 0.5}, {"mem", 64.0}}, {});
+  const mv1::Resources task1Res = carveTaskBundle(
+      *n1, {c1}, {{"cpus", 1.0}}, {{"llm_credits", pidCredits, 50.0}});
+
+  // Submit Task 1 (consumable) with brand-new custom executor `exec-c3-shared`.
+  AWAIT_READY(sched.sendAcceptTaskWithExecutor(
+      {n1->id(), c1->id()},
+      n1->node_id(),
+      "c3-task-1-consumable",
+      task1Res,
+      "exec-c3-shared",
+      execRes,
+      0.0));
+  AWAIT_READY(heldTask1);
+
+  // Next allocation offers remaining node CPUs (4 - 1.5 = 2.5 CPUs).
+  Future<mv1::scheduler::Event::Offers> offers2 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers2);
+
+  const mv1::Offer* n2 = nullptr;
+  vector<mv1::OfferID> extOffersToDecline;
+  for (const mv1::Offer& o : offers2->offers()) {
+    if (o.has_node_id()) {
+      n2 = &o;
+    } else {
+      extOffersToDecline.push_back(o.id());
+    }
+  }
+  ASSERT_NE(nullptr, n2);
+  if (!extOffersToDecline.empty()) {
+    AWAIT_READY(sched.sendDecline(extOffersToDecline, 0.0));
+  }
+
+  // Submit Task 2 (pure compute, immediate dispatch) sharing `exec-c3-shared`.
+  // Because `addExecutor` was deferred for Task 1, Task 2 creates the executor
+  // cleanly (`launch_executor=true`) and reaches TASK_RUNNING without being
+  // dropped by Node::__run.
+  Future<mv1::TaskStatus> task2Running = sched.nextStatus();
+  const mv1::Resources task2Res =
+    carveTaskBundle(*n2, {}, {{"cpus", 1.0}}, {});
+  AWAIT_READY(sched.sendAcceptTaskWithExecutor(
+      {n2->id()},
+      n2->node_id(),
+      "c3-task-2-immediate",
+      task2Res,
+      "exec-c3-shared",
+      carveTaskBundle(*n2, {}, {{"cpus", 0.5}, {"mem", 64.0}}, {}),
+      0.0));
+
+  AWAIT_READY(task2Running);
+  EXPECT_EQ("c3-task-2-immediate", task2Running->task_id().value());
+  EXPECT_EQ(mv1::TASK_RUNNING, task2Running->state());
+
+  // Now release Task 1's held consumable claim; Task 1 dispatches with
+  // `launch_executor=false` and attaches to the already-running executor.
+  Future<mv1::TaskStatus> task1Running = sched.nextStatus();
+  AWAIT_READY(poolCredits.setHoldApply(false));
+  Future<mv1::OperationState> task1Op = poolCredits.processNextHeldApply();
+  AWAIT_READY(task1Op);
+  EXPECT_EQ(mv1::OPERATION_FINISHED, task1Op.get());
+
+  AWAIT_READY(task1Running);
+  EXPECT_EQ("c3-task-1-consumable", task1Running->task_id().value());
+  EXPECT_EQ(mv1::TASK_RUNNING, task1Running->state());
+  ASSERT_EQ(2u, launchedOrder.size());
+  EXPECT_EQ("c3-task-2-immediate", launchedOrder[0]);
+  EXPECT_EQ("c3-task-1-consumable", launchedOrder[1]);
+
+  // Verify abort recovery for an unlaunched custom executor (`exec-c3-abort`):
+  // Task 1 (1 CPU) + Task 2 (1 CPU) + exec-c3-shared (0.5 CPU) = 2.5 CPUs used,
+  // leaving 1.5 CPUs free. Launch Task 3 (1 CPU) + exec-c3-abort (0.5 CPU) and
+  // fail its consumable reservation; all 1.5 CPUs must return on the next tick.
+  Future<mv1::scheduler::Event::Offers> offers3 = sched.nextOffersEvent();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offers3);
+
+  const mv1::Offer* n3 = nullptr;
+  const mv1::Offer* c3 = nullptr;
+  for (const mv1::Offer& o : offers3->offers()) {
+    if (o.has_node_id()) {
+      n3 = &o;
+    } else {
+      c3 = &o;
+    }
+  }
+  ASSERT_NE(nullptr, n3);
+  ASSERT_NE(nullptr, c3);
+
+  AWAIT_READY(poolCredits.setFailReservations(true, "c3-abort-test"));
+  Future<mv1::TaskStatus> task3Dropped = sched.nextStatus();
+  Future<mv1::scheduler::Event::Offers> offersAfterAbort =
+    sched.nextOffersEvent();
+
+  AWAIT_READY(sched.sendAcceptTaskWithExecutor(
+      {n3->id(), c3->id()},
+      n3->node_id(),
+      "c3-task-3-abort",
+      carveTaskBundle(
+          *n3, {c3}, {{"cpus", 1.0}}, {{"llm_credits", pidCredits, 50.0}}),
+      "exec-c3-abort",
+      carveTaskBundle(*n3, {}, {{"cpus", 0.5}, {"mem", 64.0}}, {}),
+      0.0));
+
+  AWAIT_READY(task3Dropped);
+  EXPECT_EQ(mv1::TASK_DROPPED, task3Dropped->state());
+
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(offersAfterAbort);
+
+  double recoveredCpus = 0.0;
+  for (const mv1::Offer& o : offersAfterAbort->offers()) {
+    if (o.has_node_id()) {
+      for (const mv1::Resource& r : o.resources()) {
+        if (r.name() == "cpus") {
+          recoveredCpus += r.scalar().value();
+        }
+      }
+    }
+  }
+  EXPECT_NEAR(1.5, recoveredCpus, 1e-6);
+}
+
 } // namespace tests {
 } // namespace internal {
 } // namespace medios {

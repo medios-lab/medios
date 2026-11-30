@@ -24,6 +24,7 @@
 #include <medios/type_utils.hpp>
 #include <medios/version.hpp>
 
+#include <medios/v1/attributes.hpp>
 #include <medios/v1/medios.hpp>
 #include <medios/v1/resources.hpp>
 #include <medios/v1/scheduler.hpp>
@@ -657,6 +658,20 @@ protected:
         return false;
       };
 
+      auto extOfferMatchesNode = [](const Offer& extOffer,
+                                    const Offer& nodeOffer) {
+        const medios::v1::Attributes nodeAttrs(nodeOffer.attributes());
+        foreach (const medios::v1::Attribute& reqAttr, extOffer.attributes()) {
+          if (strings::startsWith(reqAttr.name(), "medios.erp.")) {
+            continue;
+          }
+          if (!nodeAttrs.contains(reqAttr)) {
+            return false;
+          }
+        }
+        return true;
+      };
+
       vector<const Offer*> nodeOffers;
       vector<const Offer*> extOffers;
       hashmap<medios::v1::OfferID, Resources> remainingByExtOffer;
@@ -704,7 +719,8 @@ protected:
           bool matched = false;
           foreach (const Offer* extOffer, extOffers) {
             if (consumedOfferIds.contains(extOffer->id()) ||
-                !offerMatchesProviderName(*extOffer, reqSpec.providerName)) {
+                !offerMatchesProviderName(*extOffer, reqSpec.providerName) ||
+                !extOfferMatchesNode(*extOffer, *nodeOffer)) {
               continue;
             }
             const Resources& poolRem = stagedExtRemaining.at(extOffer->id());
@@ -1070,6 +1086,11 @@ protected:
       CHECK_NE(task.isSome(), taskGroup.isSome())
         << "Either task or task group should be set but not both";
 
+      if (terminatedTasks.contains(status.task_id())) {
+        return;
+      }
+
+      terminatedTasks.insert(status.task_id());
       terminatedTaskCount++;
 
       if (task.isSome()) {
@@ -1109,6 +1130,7 @@ private:
   size_t submittedTaskCount;
   bool suppressed;
   int terminatedTaskCount;
+  hashset<TaskID> terminatedTasks;
   Owned<Medios> medios;
 };
 
