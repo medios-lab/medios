@@ -96,6 +96,8 @@ struct Framework
 
   std::set<std::string> suppressedRoles;
 
+  std::set<std::string> externalGatedRoles;
+
   protobuf::framework::Capabilities capabilities;
 
   // Offer filters are tied to the role the filtered
@@ -687,6 +689,10 @@ public:
   void reviveOffers(
       const FrameworkID& frameworkId,
       const std::set<std::string>& roles) override;
+
+  void setExternalRoleGated(
+      const FrameworkID& frameworkId,
+      const std::set<std::string>& gatedRoles) override;
 
   void updateQuota(
       const std::string& role,

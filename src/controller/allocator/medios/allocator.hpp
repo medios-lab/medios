@@ -162,6 +162,10 @@ public:
       const FrameworkID& frameworkId,
       const std::set<std::string>& roles) override;
 
+  void setExternalRoleGated(
+      const FrameworkID& frameworkId,
+      const std::set<std::string>& gatedRoles) override;
+
   void updateQuota(
       const std::string& role,
       const Quota& quota) override;
@@ -309,6 +313,10 @@ public:
   virtual void reviveOffers(
       const FrameworkID& frameworkId,
       const std::set<std::string>& roles) = 0;
+
+  virtual void setExternalRoleGated(
+      const FrameworkID& frameworkId,
+      const std::set<std::string>& gatedRoles) = 0;
 
   virtual void updateQuota(
       const std::string& role,
@@ -689,6 +697,19 @@ inline void MediosAllocator<AllocatorProcess>::reviveOffers(
       &MediosAllocatorProcess::reviveOffers,
       frameworkId,
       roles);
+}
+
+
+template <typename AllocatorProcess>
+inline void MediosAllocator<AllocatorProcess>::setExternalRoleGated(
+    const FrameworkID& frameworkId,
+    const std::set<std::string>& gatedRoles)
+{
+  process::dispatch(
+      process,
+      &MediosAllocatorProcess::setExternalRoleGated,
+      frameworkId,
+      gatedRoles);
 }
 
 

@@ -394,6 +394,11 @@ message FrameworkInfo {
       // to implement their own logic to decide which workloads (if
       // any) are suitable for placement on remote nodes.
       REGION_AWARE = 8;
+
+      // Indicates that the framework can receive cluster-scoped external
+      // resource pool offers alongside node offers in coordinated OFFERS
+      // events and accept them jointly in LAUNCH operations.
+      EXTERNAL_RESOURCES = 9;
     }
 
     // Enum fields should be optional, see: MESOS-4997.
@@ -415,6 +420,10 @@ message FrameworkInfo {
   // is used by e.g., the default allocator to decide whether a framework is
   // interested in seeing a resource of a certain shape.
   map<string, OfferFilters> offer_filters = 13;
+
+  // Optional interest filter for cluster-scoped external resource pool names
+  // when EXTERNAL_RESOURCES is enabled. Empty subscribes to all external pools.
+  repeated string external_resource_names = 14;
 }
 
 
@@ -1333,6 +1342,25 @@ message ResourceProviderInfo {
   }
 
   optional Storage storage = 6; // EXPERIMENTAL.
+
+  // Cluster-scoped external resource pool metadata. One ResourceProvider
+  // registration represents one pool with a uniform accounting lifecycle and
+  // optional accounting epoch. A provider service exposing both reusable
+  // capacity and consumable budgets registers one logical provider per pool.
+  message ExternalInfo {
+    enum Lifecycle {
+      UNKNOWN = 0;
+      REUSABLE = 1;
+      CONSUMABLE = 2;
+    }
+
+    optional Lifecycle lifecycle = 1;
+    optional bool requires_node_publish = 2 [default = false];
+    optional string accounting_epoch = 3;
+    repeated Attribute required_node_attributes = 4;
+  }
+
+  optional ExternalInfo external = 7;
 }
 
 
@@ -2238,14 +2266,15 @@ message Request {
 
 
 /**
- * Describes some resources available on a node. An offer only
- * contains resources from a single node.
+ * Describes resources available on a single node (node_id and hostname set)
+ * or from a cluster-scoped external resource pool (node_id and hostname
+ * omitted, resources carrying provider_id).
  */
 message Offer {
   required OfferID id = 1;
   required FrameworkID framework_id = 2;
-  required NodeID node_id = 3;
-  required string hostname = 4;
+  optional NodeID node_id = 3;
+  optional string hostname = 4;
 
   // URL for reaching the node running on the host.
   optional URL url = 8;
@@ -2291,6 +2320,8 @@ message Offer {
       SHRINK_VOLUME = 12; // EXPERIMENTAL.
       CREATE_DISK = 13;   // EXPERIMENTAL.
       DESTROY_DISK = 14;  // EXPERIMENTAL.
+      RESERVE_CONSUMABLE = 15;
+      RELEASE_CONSUMABLE = 16;
     }
 
     // TODO(vinod): Deprecate this in favor of `LaunchGroup` below.
@@ -2407,6 +2438,18 @@ message Offer {
       required Resource source = 1;
     }
 
+    message ReserveConsumable {
+      repeated Resource resources = 1;
+      required string claim_id = 2;
+      optional string accounting_epoch = 3;
+    }
+
+    message ReleaseConsumable {
+      repeated Resource resources = 1;
+      required string claim_id = 2;
+      optional string accounting_epoch = 3;
+    }
+
     optional Type type = 1;
 
     // The `id` field allows frameworks to indicate that they wish to receive
@@ -2424,6 +2467,8 @@ message Offer {
     optional ShrinkVolume shrink_volume = 14; // EXPERIMENTAL.
     optional CreateDisk create_disk = 15; // EXPERIMENTAL.
     optional DestroyDisk destroy_disk = 16; // EXPERIMENTAL.
+    optional ReserveConsumable reserve_consumable = 17;
+    optional ReleaseConsumable release_consumable = 18;
   }
 }
 

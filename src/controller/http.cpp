@@ -79,6 +79,7 @@
 #include "internal/devolve.hpp"
 
 #include "controller/authorization.hpp"
+#include "controller/external_resources.hpp"
 #include "controller/machine.hpp"
 #include "controller/maintenance.hpp"
 #include "controller/controller.hpp"
@@ -446,6 +447,22 @@ string Controller::Http::SCHEDULER_HELP()
         "The returned frameworks information might be filtered based on the",
         "users authorization.",
         "See the authorization documentation for details."));
+}
+
+
+string Controller::Http::RESOURCE_PROVIDER_HELP()
+{
+  return HELP(
+    TLDR(
+        "Endpoint for external resource providers to make calls against the "
+        "controller."),
+    DESCRIPTION(
+        "Returns 200 OK stream on SUBSCRIBE and 202 Accepted on subsequent "
+        "provider calls.",
+        "",
+        "Returns 307 TEMPORARY_REDIRECT redirect to the leading controller when",
+        "current controller is not the leader."),
+    AUTHENTICATION(true));
 }
 
 
@@ -3829,6 +3846,14 @@ Future<Response> Controller::Http::_drainNode(
               << stringify(node->operations.keys()) << ")";
 
             controller->deactivate(node);
+
+            if (controller->externalResources != nullptr) {
+              controller->externalResources->abortPendingLaunchesForNode(
+                  nodeId,
+                  TaskStatus::REASON_NODE_DRAINING,
+                  "Node started draining before consumable reservation "
+                  "completed");
+            }
 
             // Tell the node to start draining.
             DrainNodeMessage message;

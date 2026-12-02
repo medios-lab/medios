@@ -904,6 +904,14 @@ private:
   // Local resource providers known by the node.
   hashmap<ResourceProviderID, ResourceProvider*> resourceProviders;
 
+  // Controller-verified cluster-scoped external resource providers that do
+  // not require node-side resource publication.
+  hashset<ResourceProviderID> externalNoPrepProviderIds;
+
+  void recordExternalNoPrepProviders(
+      const google::protobuf::RepeatedPtrField<ResourceProviderID>&
+        providerIds);
+
   // Used to establish the relationship between the operation and the
   // resources that the operation is operating on. Each resource
   // provider will keep a resource version UUID, and change it when it

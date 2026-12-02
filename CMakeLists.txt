@@ -295,6 +295,7 @@ install(CODE [[
     "src/controller/medios-controller"
     "src/node/medios-node"
     "src/medios-execute"
+    "src/medios-external-provider"
     "src/medios-fetcher"
     "src/medios-executor"
     "src/medios-default-executor"

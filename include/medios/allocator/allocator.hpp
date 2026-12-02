@@ -524,6 +524,15 @@ public:
       const std::set<std::string>& roles) = 0;
 
   /**
+   * Pauses or resumes offer generation for roles whose required external
+   * resource pools are temporarily unavailable, without clearing per-node
+   * refusal filters or mutating framework-initiated suppression state.
+   */
+  virtual void setExternalRoleGated(
+      const FrameworkID& frameworkId,
+      const std::set<std::string>& gatedRoles) = 0;
+
+  /**
    * Informs the allocator to update quota for the given role.
    *
    * It is up to the allocator implementation how to satisfy quota. An

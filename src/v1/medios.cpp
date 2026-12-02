@@ -415,6 +415,21 @@ bool operator==(
 
 
 bool operator==(
+    const ResourceProviderInfo::ExternalInfo& left,
+    const ResourceProviderInfo::ExternalInfo& right)
+{
+  return left.has_lifecycle() == right.has_lifecycle() &&
+    (!left.has_lifecycle() || left.lifecycle() == right.lifecycle()) &&
+    left.requires_node_publish() == right.requires_node_publish() &&
+    left.has_accounting_epoch() == right.has_accounting_epoch() &&
+    (!left.has_accounting_epoch() ||
+     left.accounting_epoch() == right.accounting_epoch()) &&
+    Attributes(left.required_node_attributes()) ==
+      Attributes(right.required_node_attributes());
+}
+
+
+bool operator==(
     const ResourceProviderInfo& left,
     const ResourceProviderInfo& right)
 {
@@ -435,7 +450,9 @@ bool operator==(
     left.type() == right.type() &&
     left.name() == right.name() &&
     left.has_storage() == right.has_storage() &&
-    (!left.has_storage() || left.storage() == right.storage());
+    (!left.has_storage() || left.storage() == right.storage()) &&
+    left.has_external() == right.has_external() &&
+    (!left.has_external() || left.external() == right.external());
 }
 
 
