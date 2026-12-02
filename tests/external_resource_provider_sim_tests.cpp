@@ -1773,6 +1773,15 @@ TEST_F(
     ASSERT_EQ(3u, observedClaimIds.size());
     EXPECT_NE(observedClaimIds[0], observedClaimIds[1]);
     EXPECT_NE(observedClaimIds[1], observedClaimIds[2]);
+
+    // The claim begins with the launching framework's length-prefixed ID,
+    // then the task's.
+    EXPECT_TRUE(strings::startsWith(observedClaimIds[0], "6:team:a:1:x:"))
+      << observedClaimIds[0];
+    EXPECT_TRUE(strings::startsWith(observedClaimIds[1], "4:team:3:a:x:"))
+      << observedClaimIds[1];
+    EXPECT_TRUE(strings::startsWith(observedClaimIds[2], "4:team:3:a:x:"))
+      << observedClaimIds[2];
     thirdClaimId = observedClaimIds[2];
   }
 
@@ -1968,6 +1977,123 @@ TEST_F(
   ev.values["retained_balance_before_reconcile"] = retainedAvail.get();
   ev.values["balance_after_zero_spend_settle"] = recoveredAvail.get();
   maybeWriteG02Evidence("S05", ev);
+}
+
+
+// A provider can list a finished claim in `UPDATE_STATE` again before it
+// processes the controller's acknowledgement. The controller that issued the
+// claim acknowledges it again and does not record it under
+// `unverified_external_claims`, which holds only prior leaders' claims (`P6`).
+TEST_F(
+    ExternalResourceProviderSimTest,
+    OwnClaimReportedAgainBeforeAckIsNotUnverified)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.allocation_interval = Milliseconds(50);
+
+  Try<Owned<cluster::Controller>> controller =
+    StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  StandaloneControllerDetector detector(controller.get()->pid);
+
+  const ExecutorID exId = createExecutorId("exec-own-claim");
+  MockExecutor exec(exId);
+  TestContainerizer containerizer({{exId, &exec}});
+  EXPECT_CALL(containerizer, update(_, _, _))
+    .WillRepeatedly(Return(Nothing()));
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.resources = "cpus:4;mem:4096;disk:4096";
+  Try<Owned<cluster::Node>> node =
+    StartNode(&detector, &containerizer, nodeFlags);
+  ASSERT_SOME(node);
+  Clock::advance(Seconds(2));
+  Clock::settle();
+
+  EXPECT_CALL(exec, registered(_, _, _, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(exec, launchTask(_, _))
+    .WillOnce(testing::Invoke([](ExecutorDriver* driver, const TaskInfo& task) {
+      TaskStatus running;
+      running.mutable_task_id()->CopyFrom(task.task_id());
+      running.set_state(TASK_RUNNING);
+      driver->sendStatusUpdate(running);
+
+      TaskStatus finished;
+      finished.mutable_task_id()->CopyFrom(task.task_id());
+      finished.set_state(TASK_FINISHED);
+      driver->sendStatusUpdate(finished);
+    }));
+  EXPECT_CALL(exec, shutdown(_)).Times(AtMost(1));
+
+  // The pool drops acknowledgements, so every later `UPDATE_STATE` still
+  // lists the finished claim.
+  SimExternalPool pool(
+      "own-claim-pool",
+      "api_credits",
+      mv1::ResourceProviderInfo::ExternalInfo::CONSUMABLE,
+      100.0,
+      string("win-1"));
+  ScopedProcess<SimExternalPool> poolGuard(&pool);
+  AWAIT_READY(pool.setIgnoreAcks(true));
+  pool.connectTo(controller.get()->pid);
+  AWAIT_READY(pool.subscribed());
+  Clock::settle();
+
+  ProgrammableExternalScheduler::Config cfg;
+  cfg.name = "fw-own-claim";
+  cfg.executorId = "exec-own-claim";
+  cfg.externalResourceNames = {"api_credits"};
+  cfg.minAllocatableDisjuncts = {{{"cpus", 1.0}, {"api_credits", 20.0}}};
+  cfg.autoHandleOffers = true;
+  cfg.maxTasks = 1;
+  cfg.taskSliceReqs = {{"cpus", None(), 1.0}, {"api_credits", None(), 20.0}};
+
+  ProgrammableExternalScheduler sched(
+      stringify(controller.get()->pid.address), cfg);
+  ScopedProcess<ProgrammableExternalScheduler> schedGuard(&sched);
+  AWAIT_READY(sched.subscribed());
+  Future<mv1::TaskStatus> run = sched.nextStatus();
+  Future<mv1::TaskStatus> fin = sched.nextStatus();
+  Clock::advance(controllerFlags.allocation_interval);
+  Clock::settle();
+  AWAIT_READY(run);
+  AWAIT_READY(fin);
+  EXPECT_EQ(mv1::TASK_FINISHED, fin->state());
+  drainIo();
+
+  // Force a report that lists the claim after the controller acknowledged it.
+  AWAIT_READY(pool.updateCapacity(100.0));
+  drainIo();
+
+  Future<size_t> stillUnacked = pool.unackedOpCount();
+  AWAIT_READY(stillUnacked);
+  EXPECT_EQ(1u, stillUnacked.get());
+
+  Future<process::http::Response> stateResp = process::http::get(
+      controller.get()->pid, "state", None(), basicAuthHeaders());
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(process::http::OK().status, stateResp);
+  Try<JSON::Object> stateJson = JSON::parse<JSON::Object>(stateResp->body);
+  ASSERT_SOME(stateJson);
+  Result<JSON::Array> unverifiedArr =
+    stateJson->at<JSON::Array>("unverified_external_claims");
+  ASSERT_SOME(unverifiedArr);
+  EXPECT_TRUE(unverifiedArr->values.empty()) << stringify(unverifiedArr.get());
+
+  // Once the pool processes acknowledgements, the next report is acknowledged
+  // again and the claim leaves the pool's unacknowledged set.
+  AWAIT_READY(pool.setIgnoreAcks(false));
+  AWAIT_READY(pool.updateCapacity(100.0));
+  drainIo();
+
+  Future<size_t> unacked = pool.unackedOpCount();
+  AWAIT_READY(unacked);
+  EXPECT_EQ(0u, unacked.get());
+
+  Future<double> avail = pool.availableCapacity();
+  AWAIT_READY(avail);
+  EXPECT_DOUBLE_EQ(80.0, avail.get());
 }
 
 

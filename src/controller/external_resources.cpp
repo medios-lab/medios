@@ -1579,8 +1579,12 @@ void ExternalResourceCoordinator::handleMessage(
           // Replayed terminal operation from a prior controller leader (`P6`):
           // retain the reservation at the provider, record diagnostic context
           // in bounded `unverified_external_claims` (`D5-1`), and acknowledge.
+          // An operation in `acknowledgedClaimOps` is this controller's own
+          // claim reported again before the provider processed the
+          // acknowledgement; it is acknowledged again but not recorded.
           if (operation.info().type() == Offer::Operation::RESERVE_CONSUMABLE &&
               operation.latest_status().state() == OPERATION_FINISHED &&
+              !pool.acknowledgedClaimOps.contains(opUuid) &&
               !recordedUnverifiedOps_.contains(opUuid)) {
             recordedUnverifiedOps_.insert(opUuid);
 
@@ -1620,6 +1624,12 @@ void ExternalResourceCoordinator::handleMessage(
             ack.mutable_resource_provider_id()->CopyFrom(providerId);
             manager_->acknowledgeOperationStatus(ack);
           }
+        }
+      }
+
+      foreach (const UUID& ackedUuid, utils::copy(pool.acknowledgedClaimOps)) {
+        if (!update.operations.contains(ackedUuid)) {
+          pool.acknowledgedClaimOps.erase(ackedUuid);
         }
       }
 
@@ -1889,7 +1899,8 @@ void ExternalResourceCoordinator::startPendingLaunch(
 
   const uint64_t launchId = nextLaunchId_++;
 
-  const string& fwVal = framework->id().value();
+  // `Framework::id()` returns by value; copy so `fwVal` outlives the temporary.
+  const string fwVal = framework->id().value();
   const string& taskVal = task.task_id().value();
 
   PendingLaunch launch;
@@ -2330,6 +2341,7 @@ void ExternalResourceCoordinator::maybeAcknowledgeClaim(
     manager_->acknowledgeOperationStatus(ack);
   }
 
+  pool.acknowledgedClaimOps.insert(operationUuid);
   pool.pendingClaims.erase(operationUuid);
 }
 

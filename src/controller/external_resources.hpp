@@ -218,6 +218,14 @@ private:
     hashmap<UUID, PendingClaim> pendingClaims;
     hashmap<UUID, Operation*> internalOperations;
     hashset<UUID> opsToReconcileOnNextUpdateState;
+
+    // Finished `RESERVE_CONSUMABLE` operations this controller acknowledged
+    // and stopped tracking. The provider keeps listing an operation in
+    // `UPDATE_STATE` until it processes the acknowledgement, so a report sent
+    // before that point must not be mistaken for a prior leader's claim
+    // (`P6`). An entry is removed by the first `UPDATE_STATE` that no longer
+    // lists the operation.
+    hashset<UUID> acknowledgedClaimOps;
   };
 
   struct RequiredPoolSlice
