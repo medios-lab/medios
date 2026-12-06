@@ -111,6 +111,7 @@ class AllowlistWatcher;
 namespace controller {
 
 class Controller;
+class ExternalResourceCoordinator;
 class Registrar;
 class NodeObserver;
 
@@ -514,6 +515,16 @@ public:
   {
     return info_;
   }
+
+  bool isExternalProvider(const ResourceProviderID& providerId) const;
+  Resources filterNodeResources(const Resources& resources) const;
+  Option<Error> validateExternalOffer(const Offer* offer) const;
+  Option<Error> validateExternalOfferNodeEligibility(
+      const Offer* offer,
+      const Node* node) const;
+  bool hasPendingExternalTask(
+      const FrameworkID& frameworkId,
+      const TaskID& taskId) const;
 
 protected:
   void initialize() override;
@@ -1614,6 +1625,7 @@ private:
     static std::string UNRESERVE_HELP();
     static std::string QUOTA_HELP();
     static std::string WEIGHTS_HELP();
+    static std::string RESOURCE_PROVIDER_HELP();
 
   private:
     JSON::Object __flags() const;
@@ -1965,6 +1977,7 @@ private:
   friend struct Node;
   friend struct NodesWriter;
   friend struct Subscriber;
+  friend class ExternalResourceCoordinator;
 
   // NOTE: Since 'getOffer', 'getInverseOffer' and 'nodes' are
   // protected, we need to make the following functions friends.
@@ -2389,6 +2402,8 @@ private:
 
   ::medios::allocator::OfferConstraintsFilter::Options
     offerConstraintsFilterOptions;
+
+  std::unique_ptr<ExternalResourceCoordinator> externalResources;
 };
 
 
@@ -2560,6 +2575,7 @@ struct Framework
   FrameworkInfo info;
 
   std::set<std::string> roles;
+  std::set<std::string> suppressedRoles;
 
   protobuf::framework::Capabilities capabilities;
 

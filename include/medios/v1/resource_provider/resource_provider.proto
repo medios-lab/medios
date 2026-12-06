@@ -44,6 +44,7 @@ message Event {
   // to the controller.
   message Subscribed {
     required ResourceProviderID provider_id = 1;
+    optional string controller_id = 2;
   }
 
   // Received when the controller wants to send an operation to the
@@ -70,6 +71,7 @@ message Event {
     // operating on resources that might have already been
     // invalidated.
     required UUID resource_version_uuid = 4;
+    optional string controller_id = 5;
   }
 
   // Received when the controller wants to launch a task using resources
@@ -161,6 +163,7 @@ message Call {
     // operating on resources that might have already been
     // invalidated.
     required UUID resource_version_uuid = 3;
+    optional string accounting_epoch = 4;
   }
 
   message UpdatePublishResourcesStatus {

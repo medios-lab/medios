@@ -3375,6 +3375,8 @@ public:
           ->mutable_source()
           ->set_type(Resource::DiskInfo::Source::RAW);
         break;
+      case Operation::RESERVE_CONSUMABLE:
+      case Operation::RELEASE_CONSUMABLE:
       case Operation::UNKNOWN:
         break;
     }

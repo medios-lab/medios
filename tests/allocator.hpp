@@ -211,6 +211,12 @@ ACTION_P(InvokeReviveOffers, allocator)
 }
 
 
+ACTION_P(InvokeSetExternalRoleGated, allocator)
+{
+  allocator->real->setExternalRoleGated(arg0, arg1);
+}
+
+
 ACTION_P(InvokeUpdateQuota, allocator)
 {
   allocator->real->updateQuota(arg0, arg1);
@@ -382,6 +388,11 @@ public:
     EXPECT_CALL(*this, reviveOffers(_, _))
       .WillRepeatedly(DoDefault());
 
+    ON_CALL(*this, setExternalRoleGated(_, _))
+      .WillByDefault(InvokeSetExternalRoleGated(this));
+    EXPECT_CALL(*this, setExternalRoleGated(_, _))
+      .WillRepeatedly(DoDefault());
+
     ON_CALL(*this, updateQuota(_, _))
       .WillByDefault(InvokeUpdateQuota(this));
     EXPECT_CALL(*this, updateQuota(_, _))
@@ -540,6 +551,10 @@ public:
       const std::set<std::string>&));
 
   MOCK_METHOD2(reviveOffers, void(
+      const FrameworkID&,
+      const std::set<std::string>&));
+
+  MOCK_METHOD2(setExternalRoleGated, void(
       const FrameworkID&,
       const std::set<std::string>&));
 

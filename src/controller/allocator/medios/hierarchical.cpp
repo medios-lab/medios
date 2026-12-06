@@ -875,7 +875,8 @@ void HierarchicalAllocatorProcess::activateFramework(
   foreach (const string& role, framework.roles) {
     Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
 
-    if (!framework.suppressedRoles.count(role)) {
+    if (!framework.suppressedRoles.count(role) &&
+        !framework.externalGatedRoles.count(role)) {
       frameworkSorter->activate(frameworkId.value());
     }
   }
@@ -954,6 +955,7 @@ void HierarchicalAllocatorProcess::updateFramework(
 
     framework.metrics->removeSubscribedRole(role);
     framework.suppressedRoles.erase(role);
+    framework.externalGatedRoles.erase(role);
   }
 
   framework.info = frameworkInfo;
@@ -2090,7 +2092,9 @@ void HierarchicalAllocatorProcess::reviveRoles(
   foreach (const string& role, roles) {
     Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
 
-    frameworkSorter->activate(framework.frameworkId.value());
+    if (framework.active && !framework.externalGatedRoles.count(role)) {
+      frameworkSorter->activate(framework.frameworkId.value());
+    }
     framework.suppressedRoles.erase(role);
     framework.metrics->reviveRole(role);
   }
@@ -2113,6 +2117,46 @@ void HierarchicalAllocatorProcess::reviveOffers(
   reviveRoles(framework, roles.empty() ? framework.roles : roles);
 
   generateOffers();
+}
+
+
+void HierarchicalAllocatorProcess::setExternalRoleGated(
+    const FrameworkID& frameworkId,
+    const set<string>& gatedRoles)
+{
+  CHECK(initialized);
+
+  Option<Framework*> framework_ = getFramework(frameworkId);
+  if (framework_.isNone()) {
+    return;
+  }
+
+  Framework& framework = *framework_.get();
+  const set<string> effectiveGated = gatedRoles & framework.roles;
+
+  foreach (const string& role, effectiveGated - framework.externalGatedRoles) {
+    Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
+    frameworkSorter->deactivate(frameworkId.value());
+  }
+
+  bool anyUngated = false;
+  foreach (const string& role, framework.externalGatedRoles - effectiveGated) {
+    if (framework.active && !framework.suppressedRoles.count(role)) {
+      Sorter* frameworkSorter = CHECK_NOTNONE(getFrameworkSorter(role));
+      frameworkSorter->activate(frameworkId.value());
+      anyUngated = true;
+    }
+  }
+
+  framework.externalGatedRoles = effectiveGated;
+
+  const bool hasUngatedActiveRole =
+    framework.active &&
+    !(framework.roles - framework.suppressedRoles - effectiveGated).empty();
+
+  if (anyUngated || hasUngatedActiveRole) {
+    generateOffers();
+  }
 }
 
 
@@ -2329,6 +2373,7 @@ void HierarchicalAllocatorProcess::__generateOffers()
   //   (2) For unreserved resources on the node, allocate these
   //       to a framework of any role.
   hashmap<FrameworkID, hashmap<string, hashmap<NodeID, Resources>>> offerable;
+  vector<FrameworkID> offerOrder;
 
   // NOTE: This function can operate on a small subset of
   // `allocationCandidates`, we have to make sure that we don't
@@ -2634,6 +2679,9 @@ void HierarchicalAllocatorProcess::__generateOffers()
 
         toOffer.allocate(role);
 
+        if (!offerable.contains(frameworkId)) {
+          offerOrder.push_back(frameworkId);
+        }
         offerable[frameworkId][role][nodeId] += toOffer;
         offeredSharedResources[nodeId] += toOffer.shared();
 
@@ -2790,6 +2838,9 @@ void HierarchicalAllocatorProcess::__generateOffers()
 
         toOffer.allocate(role);
 
+        if (!offerable.contains(frameworkId)) {
+          offerOrder.push_back(frameworkId);
+        }
         offerable[frameworkId][role][nodeId] += toOffer;
         offeredSharedResources[nodeId] += toOffer.shared();
 
@@ -2825,8 +2876,10 @@ void HierarchicalAllocatorProcess::__generateOffers()
   if (offerable.empty()) {
     VLOG(2) << "No allocations performed";
   } else {
-    // Now offer the resources to each framework.
-    foreachkey (const FrameworkID& frameworkId, offerable) {
+    // Invoke `offerCallback` in deterministic DRF allocation order rather than
+    // `hashmap` bucket order so lower-share frameworks receive co-offered
+    // external pools ahead of higher-share frameworks in multi-node batches.
+    foreach (const FrameworkID& frameworkId, offerOrder) {
       offerCallback(frameworkId, offerable.at(frameworkId));
     }
   }

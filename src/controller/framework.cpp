@@ -188,7 +188,11 @@ void Framework::addTask(Task* task)
     // Conversion is safe, as resources have already passed validation.
     const Resources resources = task->resources();
     totalUsedResources += resources;
-    usedResources[task->node_id()] += resources;
+
+    const Resources nodeResources = controller->filterNodeResources(resources);
+    if (!nodeResources.empty()) {
+      usedResources[task->node_id()] += nodeResources;
+    }
 
     // It's possible that we're not tracking the task's role for
     // this framework if the role is absent from the framework's
@@ -219,10 +223,15 @@ void Framework::recoverResources(Task* task)
     << "Unknown task " << task->task_id()
     << " of framework " << task->framework_id();
 
-  totalUsedResources -= task->resources();
-  usedResources[task->node_id()] -= task->resources();
-  if (usedResources[task->node_id()].empty()) {
-    usedResources.erase(task->node_id());
+  const Resources resources = task->resources();
+  totalUsedResources -= resources;
+
+  const Resources nodeResources = controller->filterNodeResources(resources);
+  if (!nodeResources.empty()) {
+    usedResources[task->node_id()] -= nodeResources;
+    if (usedResources[task->node_id()].empty()) {
+      usedResources.erase(task->node_id());
+    }
   }
 
   // If we are no longer subscribed to the role to which these resources are
@@ -294,7 +303,9 @@ void Framework::addOffer(Offer* offer)
   CHECK(!offers.contains(offer)) << "Duplicate offer " << offer->id();
   offers.insert(offer);
   totalOfferedResources += offer->resources();
-  offeredResources[offer->node_id()] += offer->resources();
+  if (offer->has_node_id()) {
+    offeredResources[offer->node_id()] += offer->resources();
+  }
 }
 
 
@@ -304,9 +315,11 @@ void Framework::removeOffer(Offer* offer)
     << "Unknown offer " << offer->id();
 
   totalOfferedResources -= offer->resources();
-  offeredResources[offer->node_id()] -= offer->resources();
-  if (offeredResources[offer->node_id()].empty()) {
-    offeredResources.erase(offer->node_id());
+  if (offer->has_node_id()) {
+    offeredResources[offer->node_id()] -= offer->resources();
+    if (offeredResources[offer->node_id()].empty()) {
+      offeredResources.erase(offer->node_id());
+    }
   }
 
   offers.erase(offer);
