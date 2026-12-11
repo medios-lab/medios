@@ -34,7 +34,8 @@ List `http://`, `https://`, or `file://` artifacts in `command.uris` so `medios-
     "shell": true,
     "value": "./run_eval.py --config conf/job.json > summary.json",
     "uris": [
-      {"value": "https://artifacts.example.org/run_eval.py", "executable": true, "extract": false},
+      {"value": "https://artifacts.example.org/run_eval.py", "executable": true, "extract": false,
+       "sha256": "<64 lowercase hex characters>"},
       {"value": "https://artifacts.example.org/bundle.tar.gz", "extract": true},
       {"value": "https://artifacts.example.org/job.json", "output_file": "conf/job.json", "extract": false}
     ]
@@ -44,6 +45,8 @@ List `http://`, `https://`, or `file://` artifacts in `command.uris` so `medios-
 
 Key behaviors:
 - `extract` defaults to `true` and automatically unpacks `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`, `.zip`, and `.gz` archives. Set `"extract": false` on standalone `.gz` data files if you want the compressed file preserved.
+- `sha256` (optional, 64 lowercase hex characters) pins the fetched file: `medios-fetcher` refuses a file whose digest differs, before making it executable or extracting it, and the task fails like a failed download (`src/launcher/fetcher.cpp`). Set it on every script and dataset whose identity a result depends on.
+- `file://` URIs and bare paths are copied from the filesystem of the node that runs the task. They work when the scheduler and node share a machine (or a mounted path); on a remote node the path must exist there.
 - `cache` is accepted on the wire for compatibility and **always ignored** (`BYPASS_CACHE`); every task fetches fresh into its sandbox.
 - `medios-node` must have `medios-fetcher` built and present in `--launcher_dir`; a missing `medios-fetcher` or failed URI download fails the task at `FETCHING` with `TASK_FAILED` (`REASON_CONTAINER_LAUNCH_FAILED`) and zero silent fallback.
 
