@@ -13,7 +13,7 @@ description: Package commands, OCI/Docker container tasks, command.uris artifact
 
 | `TaskInfo` surface | `medios` containerizer | `docker_shell` containerizer |
 |---|---|---|
-| `ContainerInfo` envelope | `{"type":"MEDIOS","medios":{"image":{"type":"DOCKER","docker":{"name":"<image>"}}}}` (also accepts `type: "DOCKER"` when `filesystem/linux` + `docker/runtime` are enabled) | `{"type":"DOCKER","docker":{"image":"<image>"}}` only; `MEDIOS` envelope is not launched |
+| `ContainerInfo` envelope | `{"type":"MEDIOS","medios":{"image":{"type":"DOCKER","docker":{"name":"<image>"}}}}` only; `DOCKER` envelope is refused (`REASON_TASK_INVALID`) | `{"type":"DOCKER","docker":{"image":"<image>"}}` only; `MEDIOS` envelope is refused (`REASON_TASK_INVALID`) |
 | `max_completion_time` | Honored (executor kills task at deadline) | Ignored |
 | `command.environment` `VALUE` | Honored | Honored (`--env`) |
 | `command.environment` `SECRET` | Honored | Ignored |
