@@ -255,6 +255,28 @@ gtest_discover_tests(test_stores
     ENVIRONMENT "LIBPROCESS_IP=127.0.0.1"
 )
 
+# --- Node runtime directory derived from the work directory ---
+add_executable(test_node_runtime_dir
+  node_runtime_dir_tests.cpp
+  main.cpp
+)
+target_link_libraries(test_node_runtime_dir
+  PRIVATE
+    medios-test-helpers-impl
+    GTest::gmock
+    GTest::gtest
+)
+target_include_directories(test_node_runtime_dir
+  PRIVATE ${CMAKE_BINARY_DIR}/include
+)
+gtest_discover_tests(test_node_runtime_dir
+  DISCOVERY_TIMEOUT 30
+  DISCOVERY_MODE PRE_TEST
+  PROPERTIES
+    TIMEOUT 60
+    ENVIRONMENT "LIBPROCESS_IP=127.0.0.1"
+)
+
 # --- Task principal: validation, authorizer, controller (DR-037) ---
 add_executable(test_task_principal
   task_principal_tests.cpp

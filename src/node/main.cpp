@@ -51,6 +51,7 @@
 #include <stout/strings.hpp>
 
 #include <stout/os/permissions.hpp>
+#include <stout/os/realpath.hpp>
 
 #ifdef __linux__
 #include <linux/systemd.hpp>
@@ -95,6 +96,7 @@
 #include "node/constants.hpp"
 #include "node/gc.hpp"
 #include "node/node.hpp"
+#include "node/runtime_dir.hpp"
 #include "node/task_status_update_manager.hpp"
 
 #include "version/version.hpp"
@@ -471,6 +473,55 @@ int main(int argc, char** argv)
   // Log any flag warnings (after logging is initialized).
   foreach (const flags::Warning& warning, load->warnings) {
     LOG(WARNING) << warning.message;
+  }
+
+  // An unset `--runtime_dir` resolves to a directory derived from the
+  // canonical `--work_dir`. This runs before any reader of the flag.
+  {
+    bool runtimeDirSet = false;
+    foreachvalue (const flags::Flag& flag, flags) {
+      if (flag.name.value == "runtime_dir") {
+        runtimeDirSet = flag.loaded_name.isSome();
+      }
+    }
+
+    if (runtimeDirSet) {
+      LOG(INFO) << "Using runtime directory '" << flags.runtime_dir << "'";
+    } else {
+      Try<Nothing> mkdir = os::mkdir(flags.work_dir);
+      if (mkdir.isError()) {
+        EXIT(EXIT_FAILURE)
+          << "Failed to create work directory '" << flags.work_dir << "': "
+          << mkdir.error();
+      }
+
+      Result<string> workDir = os::realpath(flags.work_dir);
+      if (!workDir.isSome()) {
+        EXIT(EXIT_FAILURE)
+          << "Failed to canonicalize work directory '" << flags.work_dir
+          << "': "
+          << (workDir.isError() ? workDir.error() : "No such directory");
+      }
+
+      const string base = flags.runtime_dir;
+      const string derived = derivedRuntimeDir(base, workDir.get());
+
+      Try<Nothing> shared = checkSharedRuntimeDir(base, flags.work_dir);
+      if (shared.isError()) {
+        EXIT(EXIT_FAILURE)
+          << shared.error() << ". Earlier releases shared '" << base
+          << "' between all nodes on a host that left --runtime_dir unset;"
+          << " this node now uses '" << derived << "' and would not"
+          << " recover that container. Restart this node with"
+          << " --runtime_dir=" << base << " to keep recovering from it,"
+          << " or drain its tasks before upgrading";
+      }
+
+      flags.runtime_dir = derived;
+      LOG(INFO) << "Using runtime directory '" << flags.runtime_dir
+                << "', derived from work directory '" << workDir.get()
+                << "'";
+    }
   }
 
   // Check that node's version has the expected format (SemVer).

@@ -32,6 +32,7 @@
 #include "common/protobuf_utils.hpp"
 
 #include "node/constants.hpp"
+#include "node/runtime_dir.hpp"
 
 #ifdef __linux__
 #include "node/containerizer/medios/linux_launcher.hpp"
@@ -256,24 +257,11 @@ medios::internal::node::Flags::Flags()
       "Path of the node runtime directory. This is where runtime data\n"
       "is stored by a node that it needs to persist across crashes (but\n"
       "not across reboots). This directory will be cleared on reboot.\n"
+      "When unset, the node uses `<default>/node-<hash>`, the hash taken\n"
+      "from the canonical `--work_dir`, so nodes with different work\n"
+      "directories on one host get different runtime directories.\n"
       "(Example: `/var/run/medios`)",
-      []() -> string {
-        Try<string> var = os::var();
-        if (var.isSome()) {
-          const string prefix(path::join(var.get(), "run"));
-
-          // We check for access on the prefix because the remainder
-          // of the directory structure is created by the node later.
-          Try<bool> access = os::access(prefix, R_OK | W_OK);
-          if (access.isSome() && access.get()) {
-            return path::join(prefix, "medios");
-          }
-        }
-
-        // We provide a fallback path for ease of use in case `os::var()`
-        // errors or if the directory is not accessible.
-        return path::join(os::temp(), "medios", "runtime");
-      }());
+      defaultRuntimeDirBase());
 
   add(&Flags::launcher_dir, // TODO(benh): This needs a better name.
       "launcher_dir",
