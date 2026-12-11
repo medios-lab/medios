@@ -4,6 +4,13 @@ This is a guide for LLM/AI agents that want to write schedulers (frameworks) aga
 
 If you are an AI coding assistant working **on** the medios codebase rather than as a consumer, see `CLAUDE.md` and `docs/DEVELOPMENT.md` instead. Rules for reviewing pull requests are in [Code Review Rules](#code-review-rules) at the end of this file.
 
+Prebuilt agent skills for consumer and operator workflows live under [`skills/`](skills/) (installable with `npx skills add medios-lab/medios`):
+- [`skills/medios-inspect/SKILL.md`](skills/medios-inspect/SKILL.md) — query controller/node `/api/v1` and `/state`, inspect active containerizers and offered resources, read sandbox `stdout`/`stderr` remotely, and triage task failures.
+- [`skills/medios-framework/SKILL.md`](skills/medios-framework/SKILL.md) — write HTTP v1 schedulers (principals, OS user, capabilities, RecordIO, metadata carving, gang `REQUEST`, `EXTERNAL_RESOURCES` v2, reconciliation, teardown).
+- [`skills/medios-node-setup/SKILL.md`](skills/medios-node-setup/SKILL.md) — start and drain `medios-controller` and `medios-node` locally or on Linux GPU hosts.
+- [`skills/medios-workloads/SKILL.md`](skills/medios-workloads/SKILL.md) — package commands, containers, `command.uris`, `STORE` volumes, `SECRET` env vars, and sidecar `observers` across `medios` vs. `docker_shell`.
+- [`skills/medios-sim/SKILL.md`](skills/medios-sim/SKILL.md) — run Sim A allocator benchmarks, Sim B protocol tests, and synthetic-resource local clusters before live GPU runs.
+
 ## What medios is, in one paragraph
 
 Medios is a resource broker for compute. A controller runs on one machine; one or more nodes run on machines with resources (cpus, mem, disk, gpu). The controller asks nodes "what have you got?", combines the answers into resource offers, and hands those offers to your scheduler. Your scheduler decides which tasks to launch on which offers, sends back accept/decline decisions, and gets status updates as tasks run and finish. The platform does not have built-in policy — your scheduler is the policy.
