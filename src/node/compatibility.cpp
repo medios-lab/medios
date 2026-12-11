@@ -57,13 +57,8 @@ Try<Nothing> additive(
     const NodeInfo& previous,
     const NodeInfo& current)
 {
-  if (previous.hostname() != current.hostname()) {
-    return Error(
-        "Configuration change not permitted under `additive` policy: "
-        "Hostname changed from " +
-        previous.hostname() + " to " + current.hostname());
-  }
-
+  // The hostname is only reported to frameworks and operators; nothing
+  // addresses the node by it, so a changed hostname is accepted.
   if (previous.port() != current.port()) {
     return Error(
         "Configuration change not permitted under `additive` policy: "

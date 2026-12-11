@@ -7136,21 +7136,18 @@ void Controller::_reregisterNode(
     VLOG(1) << "Node is already marked as registered: " << nodeInfo.id()
             << " at " << pid << " (" << nodeInfo.hostname() << ")";
 
-    // We don't allow reregistering this way with a different IP or
-    // hostname. This is because maintenance is scheduled at the
-    // machine level; so we would need to re-validate the node's
-    // unavailability if the machine it is running on changed.
-    if (node->pid.address.ip != pid.address.ip ||
-        node->info.hostname() != nodeInfo.hostname()) {
+    // We don't allow reregistering this way with a different IP. A
+    // different hostname is accepted: the node moves to the machine its
+    // new hostname names and takes that machine's unavailability, in
+    // `___reregisterNode`.
+    if (node->pid.address.ip != pid.address.ip) {
       LOG(WARNING) << "Node " << nodeInfo.id() << " at " << pid
                    << " (" << nodeInfo.hostname() << ") attempted to "
-                   << "reregister with different IP / hostname; expected "
-                   << node->pid.address.ip << " (" << node->info.hostname()
-                   << ") shutting it down";
+                   << "reregister with a different IP; expected "
+                   << node->pid.address.ip << ", shutting it down";
 
       ShutdownMessage message;
-      message.set_message(
-          "Node attempted to reregister with different IP / hostname");
+      message.set_message("Node attempted to reregister with a different IP");
 
       send(pid, message);
 
@@ -7676,6 +7673,34 @@ void Controller::___reregisterNode(
     node->info,
     node->totalResources,
     nodeCapabilities);
+
+  // A node restarted with a new hostname or address belongs to another
+  // machine, and takes that machine's unavailability.
+  MachineID machineId;
+  machineId.set_hostname(nodeInfo.hostname());
+  machineId.set_ip(stringify(pid.address.ip));
+
+  if (!(machineId == node->machineId)) {
+    LOG(INFO) << "Node " << *node << " moved from machine '"
+              << node->machineId << "' to '" << machineId << "'";
+
+    CHECK(machines[node->machineId].nodes.contains(node->id));
+    const bool wasUnavailable =
+      machines[node->machineId].info.has_unavailability();
+    machines[node->machineId].nodes.erase(node->id);
+
+    node->machineId = machineId;
+    machines[machineId].nodes.insert(node->id);
+
+    Option<Unavailability> unavailability;
+    if (machines[machineId].info.has_unavailability()) {
+      unavailability = machines[machineId].info.unavailability();
+    }
+
+    if (wasUnavailable || unavailability.isSome()) {
+      updateNodeUnavailability(node, unavailability);
+    }
+  }
 
   const vector<ExecutorInfo> executorInfos =
     google::protobuf::convert(reregisterNodeMessage.executor_infos());
@@ -8464,48 +8489,54 @@ void Controller::updateUnavailability(
       // The node should be registered if it is in the machines mapping.
       CHECK(nodes.registered.contains(nodeId));
 
-      Node* node = nodes.registered.get(nodeId);
-
-      if (unavailability.isSome()) {
-        // TODO(jmlvanre): Add stream operator for unavailability.
-        LOG(INFO) << "Updating unavailability of node " << *node
-                  << ", starting at "
-                  << Nanoseconds(unavailability->start().nanoseconds());
-      } else {
-        LOG(INFO) << "Removing unavailability of node " << *node;
-      }
-
-      // Rescind offers since we want to inform frameworks of the
-      // unavailability change as soon as possible.
-      foreach (Offer* offer, utils::copy(node->offers)) {
-        rescindOffer(offer);
-      }
-
-      // Remove and rescind inverse offers since the allocator will send new
-      // inverse offers for the updated unavailability.
-      foreach (InverseOffer* inverseOffer, utils::copy(node->inverseOffers)) {
-        allocator->updateInverseOffer(
-            node->id,
-            inverseOffer->framework_id(),
-            UnavailableResources{
-                inverseOffer->resources(),
-                inverseOffer->unavailability()},
-            None());
-
-        removeInverseOffer(inverseOffer, true); // Rescind!
-      }
-
-      // We remove / rescind all the offers first so that any calls to the
-      // allocator to modify its internal state are queued before the update of
-      // the unavailability in the allocator. We do this so that the allocator's
-      // state can start from a "clean slate" for the new unavailability.
-      // NOTE: Any calls from the Allocator back into the controller, for example
-      // `offer()`, are guaranteed to happen after this function exits due to
-      // the Actor pattern.
-
-      allocator->updateUnavailability(nodeId, unavailability);
+      updateNodeUnavailability(nodes.registered.get(nodeId), unavailability);
     }
   }
+}
+
+
+void Controller::updateNodeUnavailability(
+    Node* node,
+    const Option<Unavailability>& unavailability)
+{
+  if (unavailability.isSome()) {
+    // TODO(jmlvanre): Add stream operator for unavailability.
+    LOG(INFO) << "Updating unavailability of node " << *node
+              << ", starting at "
+              << Nanoseconds(unavailability->start().nanoseconds());
+  } else {
+    LOG(INFO) << "Removing unavailability of node " << *node;
+  }
+
+  // Rescind offers since we want to inform frameworks of the
+  // unavailability change as soon as possible.
+  foreach (Offer* offer, utils::copy(node->offers)) {
+    rescindOffer(offer);
+  }
+
+  // Remove and rescind inverse offers since the allocator will send new
+  // inverse offers for the updated unavailability.
+  foreach (InverseOffer* inverseOffer, utils::copy(node->inverseOffers)) {
+    allocator->updateInverseOffer(
+        node->id,
+        inverseOffer->framework_id(),
+        UnavailableResources{
+            inverseOffer->resources(),
+            inverseOffer->unavailability()},
+        None());
+
+    removeInverseOffer(inverseOffer, true); // Rescind!
+  }
+
+  // We remove / rescind all the offers first so that any calls to the
+  // allocator to modify its internal state are queued before the update of
+  // the unavailability in the allocator. We do this so that the allocator's
+  // state can start from a "clean slate" for the new unavailability.
+  // NOTE: Any calls from the Allocator back into the controller, for example
+  // `offer()`, are guaranteed to happen after this function exits due to
+  // the Actor pattern.
+
+  allocator->updateUnavailability(node->id, unavailability);
 }
 
 

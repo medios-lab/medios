@@ -493,10 +493,11 @@ medios::internal::node::Flags::Flags()
       "additive: The new state must be a superset of the old state:\n"
       "          it is permitted to add additional resources, attributes\n"
       "          and domains but not to remove or to modify existing ones.\n"
+      "          The hostname may change.\n"
       "Note that this only affects the checking done on the node itself,\n"
       "the controller may still reject the node if it detects a change that it\n"
-      "considers unacceptable, which, e.g., currently happens when port or\n"
-      "hostname are changed.",
+      "considers unacceptable, which, e.g., currently happens when the port\n"
+      "is changed.",
       "equal");
 
   add(&Flags::strict,
