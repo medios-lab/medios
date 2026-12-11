@@ -153,7 +153,10 @@ def run_one_task(controller_url: str, cmd: str, cpus: float = 0.5, mem_mb: float
                     cid = st.get("container_status", {}).get("container_id", {}).get("value")
                     if cid:
                         container_id = cid
-                    if st["state"] in ("TASK_FINISHED", "TASK_FAILED", "TASK_KILLED", "TASK_ERROR", "TASK_LOST"):
+                    if st["state"] in (
+                        "TASK_FINISHED", "TASK_FAILED", "TASK_KILLED", "TASK_ERROR",
+                        "TASK_LOST", "TASK_DROPPED", "TASK_GONE", "TASK_GONE_BY_OPERATOR",
+                    ):
                         call({"type": "TEARDOWN", "framework_id": {"value": fw_id}})
                         return st["state"]
     finally:
