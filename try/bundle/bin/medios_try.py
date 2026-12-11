@@ -140,6 +140,20 @@ def container_resources() -> str | None:
     return ";".join(parts) or None
 
 
+def host_attribute() -> str | None:
+    """The node's `host` attribute: this machine's short hostname.
+
+    A display label for people reading the controller's state and the web UI,
+    which names a node by `host`. It is not used for addressing: the node still
+    registers under the hostname its loopback IP resolves to. Characters the
+    attribute parser treats as syntax (`;`, `:`, brackets, spaces) become `-`.
+    None when the machine reports no hostname; the node then has no label.
+    """
+    short = socket.gethostname().split(".")[0]
+    label = "".join(c if c.isalnum() or c in "-_" else "-" for c in short).strip("-")
+    return f"host:{label}" if label else None
+
+
 def free_port(start: int, taken: set[int]) -> int:
     port = start
     while port < start + 200:
@@ -282,6 +296,9 @@ def cmd_up(args) -> None:
     resources = args.resources or container_resources()
     if resources:
         node_argv.append(f"--resources={resources}")
+    attributes = host_attribute()
+    if attributes:
+        node_argv.append(f"--attributes={attributes}")
     node = start("node", node_argv)
 
     url = f"http://127.0.0.1:{cport}"
