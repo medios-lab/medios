@@ -61,6 +61,7 @@
 
 #include "controller/detector/standalone.hpp"
 
+#include "node/compatibility.hpp"
 #include "node/constants.hpp"
 #include "node/gc.hpp"
 #include "node/gc_process.hpp"
@@ -2958,6 +2959,109 @@ TEST_F(ControllerTest, RegistryUpdateAfterReconfiguration)
 
     EXPECT_TRUE(found);
   }
+}
+
+
+// A node restarted under the additive policy with a new hostname keeps its
+// ID, and the controller reports and records the new hostname.
+TEST_F(ControllerTest, ReregisterWithChangedHostname)
+{
+  Clock::pause();
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.registry = "leveldb";
+  Try<Owned<cluster::Controller>> controller = StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  Future<NodeRegisteredMessage> nodeRegisteredMessage =
+    FUTURE_PROTOBUF(NodeRegisteredMessage(), controller.get()->pid, _);
+
+  // Reuse nodeFlags so both StartNode() use the same work_dir.
+  node::Flags nodeFlags = this->CreateNodeFlags();
+  nodeFlags.hostname = "100.64.0.1";
+
+  Owned<ControllerDetector> detector = controller.get()->createDetector();
+  Try<Owned<cluster::Node>> node = StartNode(detector.get(), nodeFlags);
+  ASSERT_SOME(node);
+
+  Clock::advance(nodeFlags.registration_backoff_factor);
+  AWAIT_READY(nodeRegisteredMessage);
+
+  node.get()->terminate();
+  node->reset();
+
+  Future<NodeReregisteredMessage> nodeReregisteredMessage =
+    FUTURE_PROTOBUF(NodeReregisteredMessage(), controller.get()->pid, _);
+
+  const string hostname = "node-1.example.ts.net";
+  nodeFlags.reconfiguration_policy = "additive";
+  nodeFlags.hostname = hostname;
+  node = StartNode(detector.get(), nodeFlags);
+  ASSERT_SOME(node);
+
+  Clock::advance(nodeFlags.registration_backoff_factor);
+  AWAIT_READY(nodeReregisteredMessage);
+
+  const string nodeId = nodeRegisteredMessage->node_id().value();
+  EXPECT_EQ(nodeId, nodeReregisteredMessage->node_id().value());
+
+  {
+    Future<Response> response = process::http::get(
+        controller.get()->pid,
+        "nodes?node_id=" + nodeId,
+        None(),
+        createBasicAuthHeaders(DEFAULT_CREDENTIAL));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, response);
+
+    const Try<JSON::Value> value = JSON::parse<JSON::Value>(response->body);
+    ASSERT_SOME(value);
+
+    Try<JSON::Value> expected = JSON::parse(
+        "{\"nodes\": [{\"id\": \"" + nodeId + "\","
+        " \"hostname\": \"" + hostname + "\"}]}");
+    ASSERT_SOME(expected);
+
+    EXPECT_TRUE(value->contains(expected.get())) << response->body;
+  }
+
+  {
+    Future<Response> response = process::http::get(
+        controller.get()->registrar->pid(),
+        "registry",
+        None(),
+        createBasicAuthHeaders(DEFAULT_CREDENTIAL));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, response);
+
+    const Try<JSON::Value> value = JSON::parse<JSON::Value>(response->body);
+    ASSERT_SOME(value);
+
+    Result<JSON::Array> array = value->as<JSON::Object>()
+      .find<JSON::Object>("nodes")->find<JSON::Array>("nodes");
+    ASSERT_SOME(array);
+    ASSERT_EQ(1u, array->values.size());
+
+    Result<JSON::String> recorded = array->values.at(0)
+      .as<JSON::Object>().find<JSON::String>("info.hostname");
+    ASSERT_SOME(recorded);
+    EXPECT_EQ(hostname, recorded->value);
+  }
+}
+
+
+// The additive policy accepts a changed hostname; the equal policy refuses it.
+TEST_F(ControllerTest, ReconfigurationPoliciesOnChangedHostname)
+{
+  NodeInfo previous;
+  previous.set_hostname("100.64.0.1");
+  previous.set_port(5051);
+
+  NodeInfo current = previous;
+  current.set_hostname("node-1.example.ts.net");
+
+  EXPECT_SOME(node::compatibility::additive(previous, current));
+  EXPECT_ERROR(node::compatibility::equal(previous, current));
 }
 
 

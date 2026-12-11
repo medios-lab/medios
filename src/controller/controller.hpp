@@ -201,7 +201,8 @@ Node(Controller* const _controller,
   const NodeID id;
   NodeInfo info;
 
-  const MachineID machineId;
+  // Changes when the node reregisters with a new hostname or address.
+  MachineID machineId;
 
   process::UPID pid;
 
@@ -458,6 +459,12 @@ public:
 
   void updateUnavailability(
       const MachineID& machineId,
+      const Option<Unavailability>& unavailability);
+
+  // Rescinds the node's offers and inverse offers and passes the
+  // unavailability to the allocator.
+  void updateNodeUnavailability(
+      Node* node,
       const Option<Unavailability>& unavailability);
 
   // Marks the node unreachable and returns whether the node was
