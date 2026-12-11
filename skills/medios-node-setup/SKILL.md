@@ -18,6 +18,13 @@ cmake --build build --target \
 
 On macOS hosts where `$(hostname)` is not in DNS or `/etc/hosts`, export `LIBPROCESS_IP=127.0.0.1` so `libprocess` binds without failing hostname resolution (`#189`).
 
+To run from a prebuilt release instead of a source build, follow the quick-start in `medios-lab/docs` (`docs/quick-start.md`): it downloads the release archive, checks its `.sha256`, and uses the archive's `bin/` as both the binary directory and `--launcher_dir`. The binaries print `medios 1.0.0` for `--version` regardless of the release tag (`#708`); identify a release by the commit in the archive name.
+
+Three node flags matter on a machine that already runs, or may later run, another `medios-node`:
+- **`--runtime_dir`:** defaults to `/var/run/medios` when writable, otherwise `$TMPDIR/medios/runtime` (`src/node/flags.cpp`). Every node on the host that takes the default shares that directory and its lock, so a second node fails to start (`#707`). Always pass a directory of the node's own, such as `"$WORK/node/runtime"`.
+- **`--attributes=host:<name>`:** gives the node a readable name in `GET_NODES` and `/state` (`node_info.attributes`). Use the machine's short name, `host:$(hostname -s)`.
+- **`--hostname`:** the name the controller and schedulers use to reach the node. Without it the node looks up a name for its IP and exits with `Failed to get hostname` if the lookup errors (`src/node/node.cpp`). Pass the node's DNS name when it has one; a local cluster bound to `127.0.0.1` can omit it.
+
 ```sh
 BUILD_SRC="/path/to/medios/build/src"
 WORK="/tmp/medios-local"
@@ -37,12 +44,13 @@ LIBPROCESS_IP=127.0.0.1 "$BUILD_SRC/node/medios-node" \
   --ip=127.0.0.1 \
   --port=5051 \
   --work_dir="$WORK/node" \
+  --runtime_dir="$WORK/node/runtime" \
   --launcher_dir="$BUILD_SRC" \
   --containerizers=medios \
   --launcher=posix \
   --isolation= \
   --switch_user=false \
-  --attributes="host:local;containerizer:medios" \
+  --attributes="host:$(hostname -s);containerizer:medios" \
   --resources='cpus:2;mem:1024;disk:2048' \
   >"$WORK/node.log" 2>&1 &
 ```
@@ -58,7 +66,21 @@ LIBPROCESS_IP=127.0.0.1 "$BUILD_SRC/medios-execute" \
   --controller=127.0.0.1:5050 \
   --name=smoke \
   --command='echo medios-ok'
+
+# The task's stdout, in the sandbox (runs/latest links to the most recent run)
+cat "$WORK"/node/nodes/*/frameworks/*/executors/smoke/runs/latest/stdout
 ```
+
+`medios-execute` and the controller log a `bound to loopback interface!` warning when they listen on `127.0.0.1`. On a single-machine cluster that is expected: it means no other machine can reach them.
+
+### Tear down a local cluster
+
+1. Tear down each framework you started (`TEARDOWN` from the scheduler, or the tool's own retire command) so its tasks are killed and the controller drops it.
+2. Stop the node, then the controller, with `SIGINT` or `SIGTERM` (`kill -INT <node-pid> <controller-pid>`).
+3. Confirm nothing is still listening: `lsof -nP -iTCP:5050 -iTCP:5051 -sTCP:LISTEN` prints nothing.
+4. Remove `$WORK` (controller and node work directories, the node's `--runtime_dir`, and the logs).
+
+Stop processes by the PIDs you started. A host can run other `medios-node` processes (for example a fleet node on another port) whose executors look the same in `ps`.
 
 ## 2. Linux Containerizer & GPU Isolator Matrix
 

@@ -4,7 +4,7 @@ This is a guide for LLM/AI agents that want to write schedulers (frameworks) aga
 
 If you are an AI coding assistant working **on** the medios codebase rather than as a consumer, see `CLAUDE.md` and `docs/DEVELOPMENT.md` instead. Rules for reviewing pull requests are in [Code Review Rules](#code-review-rules) at the end of this file.
 
-Prebuilt agent skills for consumer and operator workflows live under [`skills/`](skills/) (installable with `npx skills add medios-lab/medios`):
+Prebuilt agent skills for consumer and operator workflows live under [`skills/`](skills/) (installable with `npx skills add medios-lab/medios`; without Node/npx, clone this repository and copy its `skills/*` folders into your agent's skills directory, such as `.agents/skills/`):
 - [`skills/medios-inspect/SKILL.md`](skills/medios-inspect/SKILL.md) — query controller/node `/api/v1` and `/state`, inspect active containerizers and offered resources, read sandbox `stdout`/`stderr` remotely, and triage task failures.
 - [`skills/medios-framework/SKILL.md`](skills/medios-framework/SKILL.md) — write HTTP v1 schedulers (principals, OS user, capabilities, RecordIO, metadata carving, gang `REQUEST`, `EXTERNAL_RESOURCES` v2, reconciliation, teardown).
 - [`skills/medios-node-setup/SKILL.md`](skills/medios-node-setup/SKILL.md) — start and drain `medios-controller` and `medios-node` locally or on Linux GPU hosts.
