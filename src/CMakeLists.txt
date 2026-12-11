@@ -176,6 +176,7 @@ set(MEDIOS_RUNTIME_SOURCES
   node/resource_provider.cpp
   node/resource_estimator.cpp
   node/resource_estimators/noop.cpp
+  node/runtime_dir.cpp
   node/state.cpp
   node/stores.cpp
   node/task_status_update_manager.cpp
