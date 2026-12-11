@@ -65,7 +65,7 @@ For tasks running under the default command executor (`medios-executor`), `medio
 <node_work_dir>/nodes/<node_id>/frameworks/<framework_id>/executors/<executor_id>/runs/<container_id>/
 ```
 
-- `<executor_id>` defaults to `TaskInfo.name` (not `task_id.value`) when `TaskInfo.executor` is omitted.
+- `<executor_id>` defaults to `TaskInfo.task_id.value` (not `TaskInfo.name`) when `TaskInfo.executor` is omitted (`Node::getExecutorInfo` in `src/node/node.cpp`).
 - `<container_id>` is assigned by `medios-node` at launch and arrives on `TaskStatus.container_status.container_id.value` in `TASK_STARTING` or `TASK_RUNNING` (or in `GET_TASKS` under `statuses[].container_status`).
 
 Read `stdout` or `stderr` over HTTP without SSH access to the node:

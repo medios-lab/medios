@@ -279,7 +279,7 @@ Field source table:
 | `<node_work_dir>` | the `--work_dir` flag on `medios-node` (e.g. `/tmp/medios-node`) |
 | `<node_id>` | `Offer.node_id.value` on the offer you accepted |
 | `<framework_id>` | the `SUBSCRIBED` event's `framework_id.value` |
-| `<executor_id>` | for default-command-executor tasks, defaults to the task's `name` field (not `task_id`) |
+| `<executor_id>` | for default-command-executor tasks, defaults to `task_id.value` (not `name`) |
 | `<container_id>` | a UUID the node assigns at launch time; available on the `TaskStatus.container_status.container_id.value` field in the first `TASK_RUNNING` update |
 
 So to recover a finished task's stdout from a known offer:

@@ -94,4 +94,4 @@ Note: if `medios-node` is started inside an outer Medios task sandbox, unset inh
 
 Before terminating an ephemeral cloud VM (such as an AWS `g6` or RunPod GPU instance):
 1. Confirm zero active tasks remain on that `node_id` via `POST /api/v1` `{"type":"GET_TASKS"}` on `medios-controller` (or retire/suppress the consuming framework).
-2. Stop `medios-node` cleanly (`SIGTERM`) before terminating the cloud instance so executors receive `SIGTERM` -> `SIGKILL` grace handling instead of stranding tasks in `TASK_UNREACHABLE`.
+2. Send `SIGUSR1` (not `SIGTERM`) to `medios-node` and wait for the `medios-node` process to exit before terminating the cloud instance. `SIGUSR1` triggers `Node::shutdown` (`src/node/posix_signalhandler.hpp`), which sends `UnregisterNodeMessage` to `medios-controller` and shuts down any remaining frameworks/executors cleanly; `SIGTERM` terminates `medios-node` immediately via the logging signal handler without running `Node::shutdown`, stranding tasks in `TASK_UNREACHABLE`.

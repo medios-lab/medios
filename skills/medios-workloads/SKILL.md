@@ -84,5 +84,5 @@ Attach up to 8 `observers` to a `TaskInfo` to run sidecar health/telemetry watch
 Keep control-plane output collection bounded:
 - **Small structured summaries (`<= 16 MiB`):** Write `summary.json`, `metrics.tsv`, or logs to the sandbox working directory, capture `container_id` from the `TASK_STARTING` / `TASK_RUNNING` status update, and fetch via `POST http://<node-ip>:<node-port>/api/v1` `READ_FILE` at:
   `<node_work_dir>/nodes/<node_id>/frameworks/<framework_id>/executors/<executor_id>/runs/<container_id>/<filename>`
-  (where `<executor_id>` is `TaskInfo.name` for default-command-executor tasks).
+  (where `<executor_id>` is `TaskInfo.task_id.value` for default-command-executor tasks).
 - **Large checkpoints and bulk predictions:** Write directly to object storage (S3/GCS) or a writable store volume rather than streaming hundreds of megabytes through `READ_FILE`.
