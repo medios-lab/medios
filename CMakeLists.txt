@@ -211,6 +211,9 @@ configure_file(
   @ONLY
 )
 
+# The controller's read-only page (#49), compiled into the controller.
+include(cmake/webui_embed.cmake)
+
 # In-tree libraries restored in BUILD-001 (#51); ported per DR-019 in PHASE-C
 # (#41). libprocess keeps its own ENABLE_SSL switch; MEDIOS_ENABLE_SSL is
 # the one a build sets, so mirror it rather than expose two knobs.

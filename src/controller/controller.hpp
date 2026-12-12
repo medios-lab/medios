@@ -1615,6 +1615,7 @@ private:
     static std::string FRAMEWORKS_HELP();
     static std::string HEALTH_HELP();
     static std::string OPENAPI_HELP();
+    static std::string WEBUI_HELP();
     static std::string REDIRECT_HELP();
     static std::string ROLES_HELP();
     static std::string TEARDOWN_HELP();
