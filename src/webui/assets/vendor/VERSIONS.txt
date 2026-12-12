@@ -1,0 +1,27 @@
+Vendored third-party files. Each is byte-identical to the file in the npm
+registry tarball named below; only the file name changed, to ".js", so every
+script the controller serves has one extension and one Content-Type. The
+files end with a sourceMappingURL comment; the .map files are not vendored,
+so browser devtools report a missing source map.
+
+preact-11.3.0.js
+  package:  preact 11.3.0 (MIT, see LICENSE-preact.txt)
+  tarball:  https://registry.npmjs.org/preact/-/preact-11.3.0.tgz
+            sha256 71d9220b2cab59f8c3a67dda7eca0329206a16b417cd50a1a06974a32bd09a71
+  file:     package/dist/preact.mjs
+  sha256:   948b322c19f2fe6f0e9a8ba7f893fe5336666f2c731809f108dcefe4f8b84911
+
+preact-hooks-11.3.0.js
+  package:  preact 11.3.0 (MIT, see LICENSE-preact.txt)
+  tarball:  https://registry.npmjs.org/preact/-/preact-11.3.0.tgz
+  file:     package/hooks/dist/hooks.mjs
+  sha256:   b1db41409d81e5217de2ad204c9cbedb9f2c9d25e98938b08cfa43c75966a354
+  note:     imports the bare specifier "preact"; index.html maps it with an
+            import map.
+
+htm-3.1.1.js
+  package:  htm 3.1.1 (Apache-2.0, see LICENSE-htm.txt)
+  tarball:  https://registry.npmjs.org/htm/-/htm-3.1.1.tgz
+            sha256 2425b9bee11409177bcabc7f32e319926fc6690c1701c0b257c88bdff2d5ba90
+  file:     package/dist/htm.module.js
+  sha256:   ab33dd3f38059b9be4d5f5350128eefb2356639c4e0bbe9d9e8b3ba75847e9e4
