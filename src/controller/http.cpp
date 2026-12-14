@@ -1576,6 +1576,20 @@ string Controller::Http::OPENAPI_HELP()
 }
 
 
+string Controller::Http::WEBUI_HELP()
+{
+  return HELP(
+    TLDR(
+        "The controller's read-only page and its assets."),
+    DESCRIPTION(
+        "`/` returns a page showing nodes, live tasks by node, and",
+        "frameworks. The page reads `/state-summary`, `/tasks` and",
+        "`/version` from the same origin. Its files are compiled into the",
+        "controller from src/webui/."),
+    AUTHENTICATION(true));
+}
+
+
 string Controller::Http::HEALTH_HELP()
 {
   return HELP(

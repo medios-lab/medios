@@ -78,6 +78,7 @@
 #include "common/authorization.hpp"
 #include "common/http.hpp"
 #include "common/openapi_embedded.hpp"
+#include "common/webui_embedded.hpp"
 #include "common/protobuf_utils.hpp"
 #include "common/status_utils.hpp"
 #include "common/validation.hpp"
@@ -1020,6 +1021,31 @@ void Controller::initialize()
     };
     route("/openapi.json", Http::OPENAPI_HELP(), serveOpenapi);
     route("/.well-known/openapi.json", Http::OPENAPI_HELP(), serveOpenapi);
+  }
+  // The read-only page (#49): every file compiled from src/webui/ is
+  // served at /<path>, and index.html also at /. They sit in the read-only
+  // realm, so with --authenticate_http_readonly the page needs the same
+  // credentials as the routes it reads.
+  for (const webui::File& file : webui::files) {
+    auto serve = [&file](const process::http::Request& request,
+                         const Option<Principal>&)
+        -> process::Future<process::http::Response> {
+      if (request.method != "GET") {
+        return process::http::MethodNotAllowed({"GET"}, request.method);
+      }
+      process::http::OK response(
+          std::string(reinterpret_cast<const char*>(file.data), file.size));
+      response.headers["Content-Type"] = file.contentType;
+      // The files change only with the controller binary; revalidate so a
+      // browser never runs a page from an older controller.
+      response.headers["Cache-Control"] = "no-cache";
+      return response;
+    };
+    const std::string path = file.path;
+    route("/" + path, READONLY_HTTP_AUTHENTICATION_REALM, Http::WEBUI_HELP(), serve);
+    if (path == "index.html") {
+      route("/", READONLY_HTTP_AUTHENTICATION_REALM, Http::WEBUI_HELP(), serve);
+    }
   }
   route("/redirect",
         Http::REDIRECT_HELP(),

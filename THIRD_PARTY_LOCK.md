@@ -43,12 +43,15 @@ and agent reference for what those pins resolve to and why.
 | llhttp | release/v9.4.3 | [git](https://github.com/nodejs/llhttp) | `0e815792b167a9bd8ace259b95b7da953776c288` | runtime | medium |
 | libev | 4.33 | [tarball](http://dist.schmorp.de/libev/libev-4.33.tar.gz) | `SHA256:507eb7b8d1015fbec5b935f34ebed15bf346bed04a11ab82b8eee848c4205aea` | runtime | medium |
 | libseccomp | 2.4.4 | [tarball](https://github.com/seccomp/libseccomp/releases/download/v2.4.4/libseccomp-2.4.4.tar.gz) | `SHA256:4e79738d1ef3c9b7ca9769f1f8b8d84fc17143c2c1c432e53b9c64787e0ff3eb` | runtime (Linux, opt-in via `MEDIOS_ENABLE_SECCOMP_ISOLATOR`) | high |
+| Preact | 11.3.0 | [tarball](https://registry.npmjs.org/preact/-/preact-11.3.0.tgz) | `SHA256:71d9220b2cab59f8c3a67dda7eca0329206a16b417cd50a1a06974a32bd09a71` | webui | medium |
+| htm | 3.1.1 | [tarball](https://registry.npmjs.org/htm/-/htm-3.1.1.tgz) | `SHA256:2425b9bee11409177bcabc7f32e319926fc6690c1701c0b257c88bdff2d5ba90` | webui | medium |
 
 ## Role definitions
 
 - **runtime**: linked into `medios-controller`, `medios-node`, `medios-execute`, or `libmedios`. Affects runtime behavior and must compile cleanly under the project's warning policy.
 - **test**: linked only when `MEDIOS_BUILD_TESTS=ON`. Must not appear in install or export targets for runtime binaries.
 - **header-only**: include-only; no compiled artifact contributed to runtime binaries.
+- **webui**: JavaScript vendored under `src/webui/assets/vendor/`, compiled into `medios-controller` as data by `cmake/webui_embed.cmake`, and run in the operator's browser. Not fetched by `cmake/Dependencies.cmake`; the pin is the npm registry tarball's SHA256, and `src/webui/assets/vendor/VERSIONS.txt` records the SHA256 of each file taken from it.
 
 ## Risk definitions
 
@@ -73,6 +76,7 @@ Risk reflects the impact of an unexpected version drift or a tampered artifact, 
 - **llhttp release/v9.4.3 (#428):** Verified current latest upstream release (`0e815792b167a9bd8ace259b95b7da953776c288`), replacing archived `http-parser` (#412).
 - **libev 4.33 (#497):** Served from `http://dist.schmorp.de/libev/libev-4.33.tar.gz` and patched via `cmake/patches/libev-nosigmask-polarity.cmake` to backport upstream CVS `ev.c` rev 1.539 (`if (!(origflags & EVFLAG_NOSIGMASK))` polarity fix in `ev_signal_start`).
 - **elfio Release_3.9 (#420):** Only exercised on trusted host NVML/CUDA shared libraries during node GPU isolator setup (`src/modules/gpu/volume.cpp`); hardened via `cmake/patches/elfio-section-bounds.cmake` and section bounds/null checks in `stout/include/stout/elf.hpp`.
+- **Preact 11.3.0, htm 3.1.1:** Vendored as files, byte-identical to `package/dist/preact.mjs`, `package/hooks/dist/hooks.mjs` and `package/dist/htm.module.js` in the registry tarballs, renamed to `.js`. No CDN load and no build step. Risk is medium because the page renders cluster state (task names, attributes, hostnames) that frameworks and operators control; Preact escapes text children, and the page sets no `dangerouslySetInnerHTML`.
 - **libseccomp 2.4.4 (#630):** Opt-in via `-DMEDIOS_ENABLE_SECCOMP_ISOLATOR=ON` on Linux. Pinned to `2.4.4` because it includes `clone3` (required by glibc 2.34+) while shipping pre-generated syscall tables so `gperf` is not required on build hosts.
 
 ## Verification
@@ -83,7 +87,7 @@ Confirm every dep is pinned with one of: 40-char SHA, or `URL_HASH SHA256=...`.
 grep -cE 'GIT_TAG [0-9a-f]{40}|URL_HASH SHA256=' cmake/Dependencies.cmake
 ```
 
-Expected count: **14** (10 git SHAs + 4 URL hashes).
+Expected count: **14** (10 git SHAs + 4 URL hashes). The webui rows are vendored files, not CMake pins, and are not counted.
 
 To regenerate this lockfile after a pin change, resolve the new ref (always dereferencing annotated git tags to their underlying commit SHA):
 

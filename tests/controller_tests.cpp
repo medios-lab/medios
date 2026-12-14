@@ -51,6 +51,9 @@
 #include "common/authorization.hpp"
 #include "common/build.hpp"
 #include "common/protobuf_utils.hpp"
+#include "common/webui_embedded.hpp"
+
+#include "version/version.hpp"
 
 #include "controller/flags.hpp"
 #include "controller/controller.hpp"
@@ -11658,6 +11661,224 @@ TEST_F(ControllerTest, NodeReregistrationDuringMarkingUnreachable)
   // reregister after this.
   promise.set(true);
   AWAIT_READY(nodeReregisteredMessage);
+}
+
+// The controller serves every file compiled from src/webui/ at /<path>,
+// byte for byte with its Content-Type, and index.html also at /. Other
+// paths still 404, and the files accept only GET.
+TEST_F(ControllerTest, WebUIFilesServed)
+{
+  Try<Owned<cluster::Controller>> controller = StartController();
+  ASSERT_SOME(controller);
+
+  const process::http::Headers auth = createBasicAuthHeaders(DEFAULT_CREDENTIAL);
+
+  size_t served = 0;
+  for (const webui::File& file : webui::files) {
+    ++served;
+    const string body(reinterpret_cast<const char*>(file.data), file.size);
+    Future<Response> response =
+      process::http::get(controller.get()->pid, file.path, None(), auth);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, response) << file.path;
+    AWAIT_EXPECT_RESPONSE_HEADER_EQ(file.contentType, "Content-Type", response);
+    AWAIT_EXPECT_RESPONSE_BODY_EQ(body, response);
+
+    if (string(file.path) == "index.html") {
+      Future<Response> root =
+        process::http::get(controller.get()->pid, "", None(), auth);
+      AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, root);
+      AWAIT_EXPECT_RESPONSE_HEADER_EQ(file.contentType, "Content-Type", root);
+      AWAIT_EXPECT_RESPONSE_BODY_EQ(body, root);
+    }
+  }
+  EXPECT_GT(served, 0u);
+
+  Future<Response> missing =
+    process::http::get(controller.get()->pid, "app/no-such-file.js", None(), auth);
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(process::http::NotFound().status, missing);
+
+  Future<Response> post =
+    process::http::post(controller.get()->pid, "", auth, "", "text/plain");
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+      process::http::MethodNotAllowed({"GET"}).status, post);
+}
+
+
+// The page is in the read-only realm: with --authenticate_http_readonly
+// it needs the same credentials as the JSON routes it reads, and without
+// the flag it needs none.
+TEST_F(ControllerTest, WebUIReadOnlyAuthentication)
+{
+  {
+    controller::Flags controllerFlags = CreateControllerFlags();
+    ASSERT_TRUE(controllerFlags.authenticate_http_readonly);
+
+    Try<Owned<cluster::Controller>> controller = StartController(controllerFlags);
+    ASSERT_SOME(controller);
+
+    Future<Response> anonymous = process::http::get(controller.get()->pid, "");
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(Unauthorized({}).status, anonymous);
+
+    Future<Response> asset =
+      process::http::get(controller.get()->pid, "app/main.js");
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(Unauthorized({}).status, asset);
+
+    Future<Response> signedIn = process::http::get(
+        controller.get()->pid, "", None(),
+        createBasicAuthHeaders(DEFAULT_CREDENTIAL));
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, signedIn);
+  }
+
+  {
+    controller::Flags controllerFlags = CreateControllerFlags();
+    controllerFlags.authenticate_http_readonly = false;
+
+    Try<Owned<cluster::Controller>> controller = StartController(controllerFlags);
+    ASSERT_SOME(controller);
+
+    Future<Response> anonymous = process::http::get(controller.get()->pid, "");
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, anonymous);
+  }
+}
+
+
+// With one node and one running task, the three routes the page reads
+// (src/webui/app/data.js) carry every field the page renders
+// (src/webui/app/main.js). A browser is not part of this test; it checks
+// the contract between the page and the controller.
+TEST_F(ControllerTest, WebUIDataWithRunningTask)
+{
+  Try<Owned<cluster::Controller>> controller = StartController();
+  ASSERT_SOME(controller);
+
+  MockExecutor exec(DEFAULT_EXECUTOR_ID);
+  TestContainerizer containerizer(&exec);
+
+  Owned<ControllerDetector> detector = controller.get()->createDetector();
+  Try<Owned<cluster::Node>> node = StartNode(detector.get(), &containerizer);
+  ASSERT_SOME(node);
+
+  MockScheduler sched;
+  MediosSchedulerDriver driver(
+      &sched, DEFAULT_FRAMEWORK_INFO, controller.get()->pid, DEFAULT_CREDENTIAL);
+
+  EXPECT_CALL(sched, registered(&driver, _, _));
+
+  Future<vector<Offer>> offers;
+  EXPECT_CALL(sched, resourceOffers(&driver, _))
+    .WillOnce(FutureArg<1>(&offers))
+    .WillRepeatedly(Return());
+
+  driver.start();
+
+  AWAIT_READY(offers);
+  ASSERT_FALSE(offers->empty());
+
+  TaskInfo task;
+  task.set_name("webui-task");
+  task.set_principal(DEFAULT_TASK_PRINCIPAL);
+  task.mutable_task_id()->set_value("1");
+  task.mutable_node_id()->MergeFrom(offers.get()[0].node_id());
+  task.mutable_resources()->MergeFrom(offers.get()[0].resources());
+  task.mutable_executor()->MergeFrom(DEFAULT_EXECUTOR_INFO);
+
+  EXPECT_CALL(exec, registered(_, _, _, _));
+  EXPECT_CALL(exec, launchTask(_, _))
+    .WillOnce(SendStatusUpdateFromTask(TASK_RUNNING));
+
+  Future<TaskStatus> status;
+  EXPECT_CALL(sched, statusUpdate(&driver, _))
+    .WillOnce(FutureArg<1>(&status));
+
+  driver.launchTasks(offers.get()[0].id(), {task});
+
+  AWAIT_READY(status);
+  ASSERT_EQ(TASK_RUNNING, status->state());
+
+  const process::http::Headers auth = createBasicAuthHeaders(DEFAULT_CREDENTIAL);
+  auto getObject = [&](const string& path,
+                       const Option<string>& query = None()) -> JSON::Object {
+    Future<Response> response =
+      process::http::get(controller.get()->pid, path, query, auth);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, response);
+    Try<JSON::Object> parsed = JSON::parse<JSON::Object>(response->body);
+    EXPECT_SOME(parsed) << path;
+    return parsed.isSome() ? parsed.get() : JSON::Object();
+  };
+
+  // /state-summary: the node and framework views.
+  const JSON::Object summary = getObject("state-summary");
+  EXPECT_SOME(summary.find<JSON::String>("hostname"));
+
+  Result<JSON::Array> nodes = summary.find<JSON::Array>("nodes");
+  ASSERT_SOME(nodes);
+  ASSERT_EQ(1u, nodes->values.size());
+  const JSON::Object summaryNode = nodes->values[0].as<JSON::Object>();
+  EXPECT_SOME_EQ(
+      JSON::String(offers.get()[0].node_id().value()),
+      summaryNode.find<JSON::String>("id"));
+  EXPECT_SOME(summaryNode.find<JSON::String>("hostname"));
+  EXPECT_SOME_EQ(JSON::Boolean(true), summaryNode.find<JSON::Boolean>("active"));
+  EXPECT_SOME(summaryNode.find<JSON::Number>("resources.cpus"));
+  EXPECT_SOME(summaryNode.find<JSON::Number>("used_resources.cpus"));
+  EXPECT_SOME(summaryNode.find<JSON::Object>("attributes"));
+  EXPECT_SOME(summaryNode.find<JSON::Number>("registered_time"));
+
+  Result<JSON::Array> frameworks = summary.find<JSON::Array>("frameworks");
+  ASSERT_SOME(frameworks);
+  ASSERT_EQ(1u, frameworks->values.size());
+  const JSON::Object framework = frameworks->values[0].as<JSON::Object>();
+  Result<JSON::String> frameworkId = framework.find<JSON::String>("id");
+  ASSERT_SOME(frameworkId);
+  EXPECT_SOME(framework.find<JSON::String>("name"));
+  EXPECT_SOME_EQ(JSON::Boolean(true), framework.find<JSON::Boolean>("active"));
+  EXPECT_SOME_EQ(JSON::Number(1), framework.find<JSON::Number>("TASK_RUNNING"));
+  for (const string& state : {"TASK_STAGING", "TASK_STARTING", "TASK_KILLING",
+                              "TASK_FINISHED", "TASK_FAILED", "TASK_KILLED",
+                              "TASK_LOST"}) {
+    EXPECT_SOME(framework.find<JSON::Number>(state)) << state;
+  }
+
+  // /tasks, as the page requests it: the live task view.
+  const JSON::Object tasks = getObject("tasks", string("limit=100&offset=0"));
+  Result<JSON::Array> taskList = tasks.find<JSON::Array>("tasks");
+  ASSERT_SOME(taskList);
+  ASSERT_EQ(1u, taskList->values.size());
+  const JSON::Object listed = taskList->values[0].as<JSON::Object>();
+  EXPECT_SOME_EQ(JSON::String("1"), listed.find<JSON::String>("id"));
+  EXPECT_SOME_EQ(JSON::String("webui-task"), listed.find<JSON::String>("name"));
+  EXPECT_SOME_EQ(JSON::String("TASK_RUNNING"), listed.find<JSON::String>("state"));
+  EXPECT_SOME_EQ(
+      JSON::String(offers.get()[0].node_id().value()),
+      listed.find<JSON::String>("node_id"));
+  EXPECT_SOME_EQ(frameworkId.get(), listed.find<JSON::String>("framework_id"));
+  EXPECT_SOME(listed.find<JSON::Number>("resources.cpus"));
+  EXPECT_SOME(listed.find<JSON::Number>("resources.mem"));
+  Result<JSON::Array> statuses = listed.find<JSON::Array>("statuses");
+  ASSERT_SOME(statuses);
+  ASSERT_FALSE(statuses->values.empty());
+  const JSON::Object first = statuses->values[0].as<JSON::Object>();
+  EXPECT_SOME_EQ(JSON::String("TASK_RUNNING"), first.find<JSON::String>("state"));
+  EXPECT_SOME(first.find<JSON::Number>("timestamp"));
+
+  // /version: the header. The controller's main() spawns the process that
+  // serves /version; the test harness does not, so spawn one here.
+  VersionProcess versionProcess;
+  process::spawn(versionProcess);
+  Future<Response> versionResponse =
+    process::http::get(versionProcess.self(), None(), None(), auth);
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(OK().status, versionResponse);
+  Try<JSON::Object> version = JSON::parse<JSON::Object>(versionResponse->body);
+  ASSERT_SOME(version);
+  EXPECT_SOME(version->find<JSON::String>("version"));
+  process::terminate(versionProcess);
+  process::wait(versionProcess);
+
+  EXPECT_CALL(exec, shutdown(_))
+    .Times(AtMost(1));
+
+  driver.stop();
+  driver.join();
 }
 
 } // namespace tests {
