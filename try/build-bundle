@@ -39,8 +39,6 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 cp -R "$here/bundle" "$stage/medios-try"
 rm -rf "$stage/medios-try/state"
-# Bytecode from running the scripts in the checkout is not part of the bundle.
-find "$stage/medios-try" -name __pycache__ -type d -prune -exec rm -rf {} +
 if [ -n "$release_base" ]; then
   sed -i.bak "s|\"download_base\": \"[^\"]*\"|\"download_base\": \"${release_base%/}\"|" \
     "$stage/medios-try/release.json"
