@@ -92,6 +92,7 @@ using medios::v1::TaskState;
 using medios::v1::TaskStatus;
 using medios::v1::Volume;
 
+using medios::v1::scheduler::APIResult;
 using medios::v1::scheduler::Call;
 using medios::v1::scheduler::Event;
 using medios::v1::scheduler::Medios;
@@ -531,6 +532,53 @@ protected:
       call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
       medios->send(call);
     }
+  }
+
+  // How long `execute` waits for the controller to answer TEARDOWN once every
+  // task is terminal. Default, not measured: a controller on the same network
+  // answers in milliseconds, and the bound keeps an unreachable controller from
+  // holding `execute` open after its tasks have finished.
+  static constexpr Duration TEARDOWN_ANSWER_TIMEOUT = Seconds(10);
+
+  // Sends TEARDOWN and terminates this process once the controller has
+  // answered it. `send()` only queues a call, and `main()` exits as soon as
+  // this process terminates, so terminating before the answer can drop the
+  // queued ACKNOWLEDGE and TEARDOWN. ACKNOWLEDGE and TEARDOWN share the
+  // library's non-subscribe connection, so an answer to TEARDOWN means an
+  // ACKNOWLEDGE sent before it has reached the controller.
+  void teardownAndTerminate()
+  {
+    if (state != SUBSCRIBED || !frameworkInfo.has_id()) {
+      terminate(self());
+      return;
+    }
+
+    Call call;
+    call.set_type(Call::TEARDOWN);
+    call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+
+    medios->call(call)
+      .onAny(process::defer(self(), &Self::teardownAnswered, lambda::_1));
+    process::delay(TEARDOWN_ANSWER_TIMEOUT, self(), &Self::teardownUnanswered);
+  }
+
+  void teardownAnswered(const Future<APIResult>& result)
+  {
+    if (!result.isReady()) {
+      cerr << "TEARDOWN was not delivered to the controller: "
+           << (result.isFailed() ? result.failure() : "discarded") << endl;
+    } else if (result->status_code() / 100 != 2) {
+      cerr << "Controller refused TEARDOWN with HTTP status "
+           << result->status_code() << endl;
+    }
+    terminate(self());
+  }
+
+  void teardownUnanswered()
+  {
+    cerr << "Controller did not answer TEARDOWN within "
+         << TEARDOWN_ANSWER_TIMEOUT << "; exiting without its answer" << endl;
+    terminate(self());
   }
 
   void connected()
@@ -1095,13 +1143,11 @@ protected:
 
       if (task.isSome()) {
         if (static_cast<size_t>(terminatedTaskCount) >= taskCount) {
-          sendTeardown();
-          terminate(self());
+          teardownAndTerminate();
         }
       } else {
         if (terminatedTaskCount == taskGroup->tasks().size()) {
-          sendTeardown();
-          terminate(self());
+          teardownAndTerminate();
         }
       }
     }
