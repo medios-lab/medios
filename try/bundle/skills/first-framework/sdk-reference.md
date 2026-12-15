@@ -11,10 +11,13 @@ from medios_sdk.sandbox import Resolver       # reads task output files
 ## Connect
 
 ```python
-client = Client(controller_url, "euler-sums")   # runs tasks as the current OS user
+client = Client(controller_url, "euler-sums", principal="operator:preview")
 for ev in client.subscribe():                   # blocks; one event at a time
     ...
 ```
+
+`principal` is required: the controller refuses to subscribe a framework
+without one. Tasks run as the current OS user.
 
 `ev.type` is one of `medios.EVENT_SUBSCRIBED`, `EVENT_OFFERS`, `EVENT_UPDATE`,
 `EVENT_HEARTBEAT`, `EVENT_RESCIND`, `EVENT_ERROR`. After SUBSCRIBED,
@@ -79,7 +82,7 @@ not on the terminal one, so store it per task id.
 resolver = Resolver(work_dir=run["work_dir"] + "/node", node_http_port=run["node_port"])
 path = resolver.path_for(st.node_id.value, client.framework_id,
                          task_id, container_id, "stdout")
-text = resolver.read("127.0.0.1", path).data
+text = resolver.read("127.0.0.1", path).data   # a str
 ```
 
 `work_dir` is the node's work directory, which `bin/medios-try up` puts at

@@ -1,0 +1,28 @@
+Medios research preview, GPU edition: setup instructions for a coding agent.
+
+You will install Medios in one directory, start a controller and one node on
+this machine with its NVIDIA GPUs, write a small framework that runs one GPU
+task (a GPU check, a CUDA test and three Euler sums computed in CUDA), report
+its results, and then ask the user what to run next.
+
+This needs Linux (x86_64 or aarch64) with an NVIDIA driver that supports
+CUDA 13.2 or newer: the "CUDA Version" (or "CUDA UMD Version") that
+`nvidia-smi` prints. If `nvidia-smi` does not run, stop and tell the user.
+
+Rules:
+- User space only. Never use sudo or change system settings.
+- Everything goes in ./medios-try under the current directory.
+- To stop: ./medios-try/bin/medios-try down. To remove: delete ./medios-try.
+
+Download and check the setup bundle (revision @REVISION@):
+
+    curl -fsSLO @BUNDLE_URL@
+    echo "@SHA256@  @BUNDLE_NAME@" | shasum -a 256 -c -
+    mkdir medios-try && tar -xzf @BUNDLE_NAME@ -C medios-try --strip-components 1
+
+If the machine has no shasum, use `sha256sum -c -` in the second line. If the
+check does not print "OK", stop and tell the user.
+
+Then read medios-try/AGENTS.md and follow its "GPU preview" steps, working
+from the medios-try directory. Read each skill file it names only when you
+reach that step.
