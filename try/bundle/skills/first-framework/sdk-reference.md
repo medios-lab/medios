@@ -11,10 +11,13 @@ from medios_sdk.sandbox import Resolver       # reads task output files
 ## Connect
 
 ```python
-client = Client(controller_url, "euler-sums")   # runs tasks as the current OS user
+client = Client(controller_url, "euler-sums", principal="operator:preview")
 for ev in client.subscribe():                   # blocks; one event at a time
     ...
 ```
+
+`principal` is required: the controller refuses to subscribe a framework
+without one. Tasks run as the current OS user.
 
 `ev.type` is one of `medios.EVENT_SUBSCRIBED`, `EVENT_OFFERS`, `EVENT_UPDATE`,
 `EVENT_HEARTBEAT`, `EVENT_RESCIND`, `EVENT_ERROR`. After SUBSCRIBED,
