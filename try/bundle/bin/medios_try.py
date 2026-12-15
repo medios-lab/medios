@@ -4,7 +4,9 @@ Every subcommand prints one JSON object on stdout and exits 0 on success,
 non-zero on failure. Run it through bin/medios-try, which sets the paths below.
 
   install [--archive PATH]   download (or take) the pinned release and verify it
-  up [--resources SPEC]      start a controller and one node, wait for registration
+  up [--resources SPEC] [--gpu]
+                             start a controller and one node, wait for registration;
+                             --gpu also offers this machine's NVIDIA GPUs
   status                     report processes, controller and registered nodes
   down                       stop the controller and node
   diagnose                   write logs and machine facts to one archive for an issue
@@ -140,6 +142,24 @@ def container_resources() -> str | None:
     return ";".join(parts) or None
 
 
+def nvidia_gpus() -> list[str]:
+    """The GPUs `nvidia-smi -L` lists, one line each. Fails the step when there are none.
+
+    The node is started without isolation (the preview runs without root), so
+    it cannot discover GPUs or give a task its own device. It offers what it is
+    told, `gpus:N`, as a count for scheduling; a task that gets one can still
+    see every GPU on the machine.
+    """
+    if shutil.which("nvidia-smi") is None:
+        emit(False, step="gpu", error="nvidia-smi not found; --gpu needs an NVIDIA driver on this machine")
+    r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
+    gpus = [line for line in r.stdout.splitlines() if line.startswith("GPU ")]
+    if r.returncode != 0 or not gpus:
+        emit(False, step="gpu", error="nvidia-smi lists no GPUs",
+             output=(r.stderr or r.stdout).strip().splitlines()[-5:])
+    return gpus
+
+
 def host_attribute() -> str | None:
     """The node's `host` attribute: this machine's short hostname.
 
@@ -260,6 +280,7 @@ def cmd_up(args) -> None:
             stop(run[f"{name}_pid"])
         RUN.unlink()
     bins = bin_dir()
+    gpus = nvidia_gpus() if args.gpu else []
     LOGS.mkdir(parents=True, exist_ok=True)
     # Invariant: the controller registry is in_memory, so every up is a new
     # cluster and a node checkpoint from an earlier up can never be valid; a
@@ -293,7 +314,16 @@ def cmd_up(args) -> None:
         f"--port={nport}", f"--work_dir={HOME / 'node'}", f"--runtime_dir={HOME / 'node-runtime'}",
         "--containerizers=medios", "--launcher=posix", "--isolation=",
         f"--launcher_dir={bins}"]
+    if platform.system() == "Linux":
+        # The node's systemd support writes a slice under /run/systemd/system,
+        # which only root can do; without it, executors are the node's children
+        # and stop with it (medios-lab/medios#80).
+        node_argv.append("--no-systemd_enable_support")
     resources = args.resources or container_resources()
+    if gpus:
+        # The node keeps detecting cpus, mem, disk and ports for whatever
+        # --resources leaves out.
+        resources = ";".join(filter(None, [resources, f"gpus:{len(gpus)}"]))
     if resources:
         node_argv.append(f"--resources={resources}")
     attributes = host_attribute()
@@ -304,7 +334,7 @@ def cmd_up(args) -> None:
     url = f"http://127.0.0.1:{cport}"
     run = {"controller_url": url, "controller_port": cport, "node_port": nport,
            "controller_pid": controller.pid, "node_pid": node.pid,
-           "work_dir": str(HOME), "bundle_revision": bundle_revision()}
+           "work_dir": str(HOME), "gpus": gpus, "bundle_revision": bundle_revision()}
     RUN.write_text(json.dumps(run, indent=2))
 
     def fail(**fields) -> None:
@@ -397,6 +427,8 @@ def main() -> None:
     i.add_argument("--archive", help="install from this local archive instead of downloading it")
     u = sub.add_parser("up")
     u.add_argument("--resources", help="node resources, e.g. 'cpus:2;mem:1024'; default: detected")
+    u.add_argument("--gpu", action="store_true",
+                   help="also offer the GPUs nvidia-smi lists, as gpus:N; fails when there are none")
     for name in ("status", "down", "diagnose"):
         sub.add_parser(name)
     args = p.parse_args()

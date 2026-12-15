@@ -6,7 +6,8 @@
 #
 # <sdk-checkout>     a clean checkout of medios-lab/medios-sdk-python at the
 #                    commit the bundle pins
-# <out-dir>          where the tarball, its .sha256 and index.txt are written
+# <out-dir>          where the tarball, its .sha256, index.txt and index-gpu.txt
+#                    are written
 # <bundle-base-url>  the URL the tarball will be downloaded from, without the
 #                    file name (the release asset location)
 # <release-base-url> optional: where the Medios release archives are fetched
@@ -51,9 +52,13 @@ tar -czf "$out/$name" -C "$stage" medios-try
 sha=$(shasum -a 256 "$out/$name" | cut -d' ' -f1)
 echo "$sha  $name" > "$out/$name.sha256"
 
-sed -e "s|@REVISION@|$rev|g" -e "s|@BUNDLE_URL@|$base_url/$name|g" \
-    -e "s|@SHA256@|$sha|g" -e "s|@BUNDLE_NAME@|$name|g" \
-    "$here/index.txt.in" > "$out/index.txt"
+# index.txt is the CPU preview's entry text, index-gpu.txt the GPU preview's;
+# both point at the same bundle.
+for entry in index index-gpu; do
+  sed -e "s|@REVISION@|$rev|g" -e "s|@BUNDLE_URL@|$base_url/$name|g" \
+      -e "s|@SHA256@|$sha|g" -e "s|@BUNDLE_NAME@|$name|g" \
+      "$here/$entry.txt.in" > "$out/$entry.txt"
+done
 
-printf '{"ok":true,"revision":"%s","bundle":"%s","sha256":"%s","index":"%s"}\n' \
-  "$rev" "$out/$name" "$sha" "$out/index.txt"
+printf '{"ok":true,"revision":"%s","bundle":"%s","sha256":"%s","index":"%s","index_gpu":"%s"}\n' \
+  "$rev" "$out/$name" "$sha" "$out/index.txt" "$out/index-gpu.txt"

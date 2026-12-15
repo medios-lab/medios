@@ -1,0 +1,11 @@
+#!/bin/sh
+# medios-cuda-python: run a Python script with CuPy and the CUDA runtime and
+# compiler libraries from PyPI, so a machine needs only the NVIDIA driver.
+# A GPU task runs it by absolute path; it keeps every download under state/.
+set -eu
+. "$(dirname "$0")/uv-env.sh"
+# Parameter: CuPy and CUDA 13.2 wheels, pinned per bundle revision. The
+# driver must support CUDA 13.2 or newer (the "CUDA Version" nvidia-smi
+# prints). 13.0 wheels fail: CuPy loads the 13.2 runtime beside them.
+exec "$uv" run --quiet --no-project --python "$MEDIOS_TRY_PYTHON" \
+  --with cupy-cuda13x==14.2.0 --with "cuda-toolkit[nvrtc,cudart]==13.2.*" python "$@"

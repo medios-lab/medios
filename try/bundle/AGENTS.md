@@ -35,5 +35,21 @@ before.
    own.
 5. When the user is done, run `bin/medios-try down`.
 
+## GPU preview
+
+When the setup instructions you were given are the GPU ones, run these steps
+in place of steps 1 to 3:
+
+1. Follow `skills/setup/SKILL.md`, but start the node with
+   `bin/medios-try up --gpu`. It fails with JSON when `nvidia-smi` lists no
+   GPU; tell the user and stop.
+2. Write and run a framework that launches one GPU task, which checks the GPU,
+   tests CUDA and computes the three Euler sums in a CUDA kernel:
+   `skills/gpu-framework/SKILL.md`.
+3. Report to the user what started, which GPU and CUDA versions the task saw,
+   and the three sums from step 2.
+
+Then continue with steps 4 and 5.
+
 If you can start subagents, you can hand step 1 or step 2 to one; give it this
 file and the skill file for that step.
