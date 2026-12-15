@@ -38,8 +38,9 @@ preview's needs above (for the GPU preview: `nvidia-smi` must run, and the
 tell the user why and go back to step 1.
 
 If the user chose another machine, run every command from here on through ssh
-to it, starting each with `cd` to the chosen directory, since each ssh call is
-a new shell. Write files on it by piping them through ssh. You keep talking to
+to it, starting each with `cd`, since each ssh call is a new shell: to the
+chosen directory until step 3 extracts the bundle, and to medios-try inside it
+after that. Write files on it by piping them through ssh. You keep talking to
 the user here; only the commands run there.
 
 Step 3: download and check the setup bundle (revision @REVISION@), in the
