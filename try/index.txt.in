@@ -1,22 +1,58 @@
 Medios research preview: setup instructions for a coding agent.
 
-You will install Medios in one directory, start a controller and one node on
-this machine, write a small framework that runs three tasks, check their
-results, and then ask the user what to run next.
+You will install Medios in one directory on one machine, start a controller
+and one node there, write a small framework that runs tasks on the node, check
+their results, and then ask the user what to run next.
 
 Rules:
 - User space only. Never use sudo or change system settings.
-- Everything goes in ./medios-try under the current directory.
-- To stop: ./medios-try/bin/medios-try down. To remove: delete ./medios-try.
+- Everything goes in one directory, medios-try, on the machine the user picks.
+- To stop: medios-try/bin/medios-try down. To remove: delete medios-try.
 
-Download and check the setup bundle (revision @REVISION@):
+Step 1: ask the user what to run and where.
+
+Before running any command, ask the user these questions, all in one message
+(use your question tool if you have one), and wait for the answers.
+@PREVIEW_NOTE@
+
+1. Which preview?
+   - CPU: three Euler sums computed with awk. Runs on macOS on Apple silicon
+     or on Linux (x86_64 or aarch64).
+   - GPU: checks the GPU, tests CUDA and computes the same sums in a CUDA
+     kernel. Needs Linux (x86_64 or aarch64) with an NVIDIA driver that
+     supports CUDA 13.2 or newer.
+2. Which machine?
+   - This one, the machine you are running on.
+   - Another machine you can reach over ssh. Ask for the ssh destination
+     (user@host) and any key file or port it needs.
+3. Which directory on that machine? medios-try is created inside it. Offer
+   the current directory for this machine and the home directory for an ssh
+   machine as the default.
+
+Step 2: check the machine.
+
+Run `uname -sm` on the chosen machine; for the GPU preview, also run
+`nvidia-smi` there. Show the user the result. If the machine does not meet the
+preview's needs above (for the GPU preview: `nvidia-smi` must run, and the
+"CUDA Version" or "CUDA UMD Version" in its header must be 13.2 or newer),
+tell the user why and go back to step 1.
+
+If the user chose another machine, run every command from here on through ssh
+to it, starting each with `cd`, since each ssh call is a new shell: to the
+chosen directory until step 3 extracts the bundle, and to medios-try inside it
+after that. Write files on it by piping them through ssh. You keep talking to
+the user here; only the commands run there.
+
+Step 3: download and check the setup bundle (revision @REVISION@), in the
+chosen directory on the chosen machine:
 
     curl -fsSLO @BUNDLE_URL@
     echo "@SHA256@  @BUNDLE_NAME@" | shasum -a 256 -c -
     mkdir medios-try && tar -xzf @BUNDLE_NAME@ -C medios-try --strip-components 1
 
-On Linux without shasum, use `sha256sum -c -` in the second line. If the
+If the machine has no shasum, use `sha256sum -c -` in the second line. If the
 check does not print "OK", stop and tell the user.
 
-Then read medios-try/AGENTS.md and follow it, working from the medios-try
-directory. Read each skill file it names only when you reach that step.
+Step 4: read medios-try/AGENTS.md and follow it, working from the medios-try
+directory. For the GPU preview, follow its "GPU preview" steps. Read each
+skill file it names only when you reach that step.
