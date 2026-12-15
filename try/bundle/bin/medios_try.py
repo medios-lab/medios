@@ -363,7 +363,7 @@ def cmd_up(args) -> None:
 def cmd_status(args) -> None:
     run = read_run()
     if run is None:
-        emit(False, step="status", running=False, error="no preview has been started; run `bin/medios-try up`")
+        emit(False, step="status", running=False, error="no preview is running; run `bin/medios-try up`")
     procs = {"controller": alive(run["controller_pid"]), "node": alive(run["node_pid"])}
     try:
         state = get_json(f"{run['controller_url']}/state")

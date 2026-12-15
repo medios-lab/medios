@@ -1,6 +1,7 @@
 # Run a multi-step pipeline
 
-Two stages in one framework you write, starting from `euler.py`:
+Two stages in one framework you write, starting from the framework
+you wrote in step 2:
 
 1. Transcribe: one task per recording, each writing a transcript file.
 2. Index: one task that starts only after every transcribe task reached

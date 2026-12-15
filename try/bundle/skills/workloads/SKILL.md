@@ -20,6 +20,7 @@ will fail.
 Each choice has its own file in this directory: `local-model.md`,
 `comfyui.md`, `batch.md`, `pipeline.md`. Read only the one the user picks.
 
-For a workload of the user's own, start from the `euler.py` you wrote: change
+For a workload of the user's own, start from the framework you wrote (`euler.py`, or
+`gpu_euler_framework.py` in the GPU preview): change
 the task command and the resources, keep the offer, acknowledge and teardown
 handling as it is.

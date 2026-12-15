@@ -5,8 +5,11 @@ description: Write a one-off Medios framework in Python that launches one task a
 
 # Your first GPU framework
 
-You write the framework yourself, as in the CPU preview. The SDK calls you
-need are in `../first-framework/sdk-reference.md`. Don't read the SDK source.
+You write the framework yourself; it is the user's starting point for their
+own GPU work, so keep it short and readable. The SDK calls you need are in
+`skills/first-framework/sdk-reference.md`; read that file, not the rest of
+`skills/first-framework/`, which is the CPU preview's step 2. Don't read the
+SDK source.
 
 ## The task
 
@@ -19,10 +22,23 @@ holds the kernel. It does four things and prints one JSON object on stdout:
 2. Opens the first GPU through CUDA and reports its name, compute capability
    and the driver and runtime CUDA versions (`cuda`).
 3. Computes Σ 1/nˢ to N = 1,000,000 for s = 2, 4 and 6 in a CUDA kernel and
-   compares each with π²/6, π⁴/90 and π⁶/945 (`sums`). A sum passes within
-   2/N = 2e-6, as in the CPU preview.
+   compares each with π²/6, π⁴/90 and π⁶/945 (`sums`). The partial sum falls
+   short of the series by less than 1/N, so a sum passes within 2/N = 2e-6.
 4. Sets `ok` to true only if every sum passed, and exits 0 only then. Any
    failure is in `error`.
+
+The output has these fields:
+
+| Field | Contents |
+| --- | --- |
+| `gpu.device_files` | NVIDIA device files under `/dev` |
+| `gpu.nvidia_smi` | a list of `{index, name, driver, memory}`, or null without `nvidia-smi` |
+| `cuda.device` | the name of GPU 0 as CUDA reports it |
+| `cuda.compute_capability` | for example `"7.5"` |
+| `cuda.driver_cuda_version`, `cuda.runtime_cuda_version` | integers: 13020 is CUDA 13.2 |
+| `sums` | a list of `{s, value, expected, diff, pass}` |
+| `ok` | true only if every sum passed |
+| `error` | present only on failure |
 
 Give the task one launch, with these resources:
 
