@@ -218,13 +218,13 @@ protected:
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     int port = 0;
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
       socklen_t len = sizeof(addr);
       if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-        port = ::ntohs(addr.sin_port);
+        port = ntohs(addr.sin_port);
       }
     }
     ::close(fd);
@@ -484,12 +484,12 @@ TEST_F(
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = 0;
   ASSERT_EQ(0, ::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
   socklen_t len = sizeof(addr);
   ASSERT_EQ(0, ::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &len));
-  const int mockPort = ::ntohs(addr.sin_port);
+  const int mockPort = ntohs(addr.sin_port);
   ASSERT_EQ(0, ::listen(listenFd, 16));
 
   auto sendRecord = [](int fd, const string& jsonBody) {
