@@ -58,9 +58,10 @@ its own working directory:
 where `<bundle>` is the absolute path of this bundle directory.
 
 The first run downloads CuPy and the CUDA runtime and compiler libraries from
-PyPI into `state/`, about 600 MB, and takes one to two minutes; later runs take
-seconds. The machine needs only the NVIDIA driver, and it must support CUDA
-13.2 or newer (the "CUDA Version" `nvidia-smi` prints).
+PyPI into `state/`, a few hundred MB; later runs reuse them. The machine needs
+only the NVIDIA driver, and it must support CUDA 13.2 or newer. `nvidia-smi`
+prints that version in its header, labelled "CUDA Version" or, on newer
+drivers, "CUDA UMD Version".
 
 ## Steps
 

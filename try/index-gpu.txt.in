@@ -6,7 +6,8 @@ task (a GPU check, a CUDA test and three Euler sums computed in CUDA), report
 its results, and then ask the user what to run next.
 
 This needs Linux (x86_64 or aarch64) with an NVIDIA driver that supports
-CUDA 13.2 or newer. If `nvidia-smi` does not run, stop and tell the user.
+CUDA 13.2 or newer: the "CUDA Version" (or "CUDA UMD Version") that
+`nvidia-smi` prints. If `nvidia-smi` does not run, stop and tell the user.
 
 Rules:
 - User space only. Never use sudo or change system settings.
