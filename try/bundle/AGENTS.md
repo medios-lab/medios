@@ -37,8 +37,8 @@ before.
 
 ## GPU preview
 
-When the setup instructions you were given are the GPU ones, run these steps
-in place of steps 1 to 3:
+When the user chose the GPU preview, run these steps in place of steps 1
+to 3:
 
 1. Follow `skills/setup/SKILL.md`, but start the node with
    `bin/medios-try up --gpu`. It fails with JSON when `nvidia-smi` lists no

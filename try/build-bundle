@@ -52,13 +52,16 @@ tar -czf "$out/$name" -C "$stage" medios-try
 sha=$(shasum -a 256 "$out/$name" | cut -d' ' -f1)
 echo "$sha  $name" > "$out/$name.sha256"
 
-# index.txt is the CPU preview's entry text, index-gpu.txt the GPU preview's;
-# both point at the same bundle.
-for entry in index index-gpu; do
+# Both entry texts come from index.txt.in and point at the same bundle.
+# index.txt asks the user which preview to run; index-gpu.txt is the GPU
+# preview's link, so it tells the agent that question is answered.
+render() {
   sed -e "s|@REVISION@|$rev|g" -e "s|@BUNDLE_URL@|$base_url/$name|g" \
       -e "s|@SHA256@|$sha|g" -e "s|@BUNDLE_NAME@|$name|g" \
-      "$here/$entry.txt.in" > "$out/$entry.txt"
-done
+      -e "$1" "$here/index.txt.in" > "$2"
+}
+render '/@PREVIEW_NOTE@/d' "$out/index.txt"
+render 's|@PREVIEW_NOTE@|The user already chose the GPU preview: skip question 1.|' "$out/index-gpu.txt"
 
 printf '{"ok":true,"revision":"%s","bundle":"%s","sha256":"%s","index":"%s","index_gpu":"%s"}\n' \
   "$rev" "$out/$name" "$sha" "$out/index.txt" "$out/index-gpu.txt"
