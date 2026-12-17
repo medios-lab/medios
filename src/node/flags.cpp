@@ -243,6 +243,12 @@ medios::internal::node::Flags::Flags()
       "may only be fetched if their canonical (`realpath`) path resides\n"
       "within this canonical directory prefix (#399).");
 
+  add(&Flags::observer_allowed_prefix,
+      "observer_allowed_prefix",
+      "When set, task observers (`TaskInfo.observers`) may not use shell\n"
+      "commands (`shell: true`) and their executable must resolve via\n"
+      "`realpath` inside this canonical host directory prefix.");
+
   add(&Flags::work_dir,
       "work_dir",
       "Path of the node work directory. This is where executor sandboxes\n"

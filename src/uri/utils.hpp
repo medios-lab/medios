@@ -17,11 +17,14 @@
 #ifndef __URI_UTILS_HPP__
 #define __URI_UTILS_HPP__
 
+#include <functional>
 #include <string>
+#include <vector>
 
 #include <stout/error.hpp>
 #include <stout/none.hpp>
 #include <stout/option.hpp>
+#include <stout/try.hpp>
 
 #include <medios/uri/uri.hpp>
 
@@ -55,8 +58,21 @@ URI redact(const URI& uri);
 // unspecified addresses (0.0.0.0, ::), and when
 // `MEDIOS_FETCHER_DISALLOW_PRIVATE_IPS=true` is set in the environment, also
 // rejects loopback and RFC1918 private IP literals (#386).
-Option<Error> validateNetworkTarget(const URI& uri);
+Option<Error> validateNetworkTarget(const URI& uri, bool resolveDns = true);
 Option<Error> validateUrlTarget(const std::string& url);
+
+// Validates `url` and, when its authority names a DNS hostname rather than an
+// IP literal, resolves and validates every returned A/AAAA record in a single
+// lookup (failing closed on DNS resolution errors) and returns a `host:port:ip`
+// entry suitable for `curl --resolve` to prevent DNS-rebinding TOCTOU.
+Try<Option<std::string>> resolveCurlPin(const std::string& url);
+
+using HostResolver =
+  std::function<Try<std::vector<std::string>>(const std::string& host)>;
+
+// Installs or clears a custom hostname-to-IP resolver for deterministic
+// DNS-pinning and rebinding unit tests.
+void setHostResolverForTesting(const Option<HostResolver>& resolver);
 
 
 // Validates that a local filesystem URI path is permitted by

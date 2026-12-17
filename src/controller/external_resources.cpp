@@ -32,6 +32,8 @@
 #include <stout/utils.hpp>
 #include <stout/uuid.hpp>
 
+#include "common/authorization.hpp"
+#include "common/http.hpp"
 #include "common/protobuf_utils.hpp"
 #include "common/resources_utils.hpp"
 
@@ -243,8 +245,22 @@ Future<Response> ExternalResourceCoordinator::api(
     return ServiceUnavailable("Controller has not finished recovery");
   }
 
-  CHECK_NOTNULL(manager_.get());
-  return manager_->api(request, principal);
+  return ObjectApprovers::create(
+             controller_->authorizer,
+             principal,
+             {authorization::MODIFY_RESOURCE_PROVIDER_CONFIG})
+    .then(defer(
+        controller_->self(),
+        [this, request, principal](
+            const Owned<ObjectApprovers>& approvers) -> Future<Response> {
+          if (!approvers->approved<
+                  authorization::MODIFY_RESOURCE_PROVIDER_CONFIG>()) {
+            return process::http::Forbidden();
+          }
+
+          CHECK_NOTNULL(manager_.get());
+          return manager_->api(request, principal);
+        }));
 }
 
 

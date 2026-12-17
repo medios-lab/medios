@@ -751,7 +751,7 @@ static Future<MessageEvent*> parse(const Request& request)
     }
   }
 
-  if (from.isNone()) {
+  if (from.isNone() || !from.get()) {
     return Failure("Failed to determine sender from request headers");
   }
 
@@ -780,17 +780,27 @@ static Future<MessageEvent*> parse(const Request& request)
       return ip;
     };
 
-    const net::IP peerIp = normalizeIp(request.client->ip);
     const net::IP claimedIp = normalizeIp(from->address.ip);
     const net::IP localIp = normalizeIp(__address__.ip);
-    const bool bothLoopback = peerIp.isLoopback() && claimedIp.isLoopback();
-    const bool localLoopback =
-      peerIp.isLoopback() && claimedIp == localIp;
-    if (claimedIp != peerIp && !bothLoopback && !localLoopback) {
+
+    Try<network::inet::Address> clientInetAddress =
+      network::convert<network::inet::Address>(request.client.get());
+
+    if (clientInetAddress.isSome()) {
+      const net::IP peerIp = normalizeIp(clientInetAddress->ip);
+      const bool bothLoopback = peerIp.isLoopback() && claimedIp.isLoopback();
+      const bool localLoopback =
+        peerIp.isLoopback() && claimedIp == localIp;
+      if (claimedIp != peerIp && !bothLoopback && !localLoopback) {
+        return Failure(
+            "Rejecting libprocess message with spoofed Libprocess-From IP: "
+            "message from '" + stringify(*from) +
+            "' was sent from mTLS peer IP '" + stringify(peerIp) + "'");
+      }
+    } else if (!claimedIp.isLoopback() && claimedIp != localIp) {
       return Failure(
-          "Rejecting libprocess message with spoofed Libprocess-From IP: "
-          "message from '" + stringify(*from) +
-          "' was sent from mTLS peer IP '" + stringify(peerIp) + "'");
+          "Rejecting libprocess message with spoofed Libprocess-From IP "
+          "over local socket: message claimed '" + stringify(*from) + "'");
     }
   }
 #endif // USE_SSL_SOCKET
@@ -1123,6 +1133,24 @@ bool initialize(
   foreach (const flags::Warning& warning, load->warnings) {
     LOG(WARNING) << warning.message;
   }
+
+#ifndef USE_SSL_SOCKET
+  {
+    const Option<string> sslEnabledEnv =
+      os::getenv("LIBPROCESS_SSL_ENABLED").isSome()
+        ? os::getenv("LIBPROCESS_SSL_ENABLED")
+        : os::getenv("SSL_ENABLED");
+    if (sslEnabledEnv.isSome()) {
+      const string lowered = strings::lower(strings::trim(sslEnabledEnv.get()));
+      if (!lowered.empty() && lowered != "false" && lowered != "0") {
+        EXIT(EXIT_FAILURE)
+          << "LIBPROCESS_SSL_ENABLED=" << sslEnabledEnv.get()
+          << " was requested, but this binary was built without TLS support"
+          << " (MEDIOS_ENABLE_SSL=OFF); refusing to fall back to plaintext";
+      }
+    }
+  }
+#endif // USE_SSL_SOCKET
 
   uint16_t port = 0;
 

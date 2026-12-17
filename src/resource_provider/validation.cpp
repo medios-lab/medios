@@ -16,6 +16,9 @@
 
 #include "resource_provider/validation.hpp"
 
+#include <cmath>
+
+#include <medios/resources.hpp>
 #include <medios/type_utils.hpp>
 
 #include <stout/foreach.hpp>
@@ -91,8 +94,23 @@ Option<Error> validate(
         return Error("Expecting 'update_state' to be present");
       }
 
-      if (resourceProviderInfo.isSome() && resourceProviderInfo->has_id()) {
-        foreach (const Resource& resource, call.update_state().resources()) {
+      Option<Error> resourceError =
+        Resources::validate(call.update_state().resources());
+      if (resourceError.isSome()) {
+        return Error(
+            "Invalid resources in 'update_state': " + resourceError->message);
+      }
+
+      foreach (const Resource& resource, call.update_state().resources()) {
+        if (resource.type() == Value::SCALAR) {
+          const double val = resource.scalar().value();
+          if (!std::isfinite(val) || val < 0.0 || val > 9e15) {
+            return Error(
+                "Invalid scalar resource value in 'update_state' for '" +
+                resource.name() + "'");
+          }
+        }
+        if (resourceProviderInfo.isSome() && resourceProviderInfo->has_id()) {
           if (!resource.has_provider_id() ||
               resource.provider_id() != resourceProviderInfo->id()) {
             return Error("Inconsistent resource provider ID in 'update_state'");

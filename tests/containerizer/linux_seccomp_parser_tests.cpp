@@ -16,11 +16,15 @@
 
 #include <gtest/gtest.h>
 
+#include <stout/fs.hpp>
 #include <stout/gtest.hpp>
+#include <stout/os.hpp>
+#include <stout/path.hpp>
 #include <stout/try.hpp>
 
 #include "linux/capabilities.hpp"
 #include "linux/seccomp/seccomp_parser.hpp"
+#include "node/containerizer/medios/isolators/linux/seccomp.hpp"
 
 using medios::seccomp::ContainerSeccompProfile;
 
@@ -536,6 +540,49 @@ TEST_F(SeccompParserTest, SECCOMP_ParseInvalidSeccompProfile)
         ]
       })~",
       "Unknown capability: 'CAP_SYS_ADMIN!!BUG'");
+}
+
+
+// Verifies that `LinuxSeccompIsolatorProcess::resolveProfilePath` confines
+// `seccomp.profile_name` to canonical files inside `--seccomp_config_dir`,
+// rejecting absolute paths, `../` escapes, and symlinks pointing outside.
+TEST_F(SeccompParserTest, SECCOMP_ResolveProfilePathConfinesToConfigDir)
+{
+  const Try<string> tempRoot = os::mkdtemp();
+  ASSERT_SOME(tempRoot);
+
+  const string configDir = path::join(tempRoot.get(), "profiles");
+  const string nestedDir = path::join(configDir, "nested");
+  const string outsideDir = path::join(tempRoot.get(), "profiles-outside");
+  ASSERT_SOME(os::mkdir(nestedDir));
+  ASSERT_SOME(os::mkdir(outsideDir));
+
+  const string insideProfile = path::join(configDir, "default.json");
+  const string nestedProfile = path::join(nestedDir, "strict.json");
+  const string outsideProfile = path::join(outsideDir, "unconfined.json");
+  const string symlinkEscape = path::join(configDir, "escape.json");
+
+  ASSERT_SOME(os::write(insideProfile, "{}"));
+  ASSERT_SOME(os::write(nestedProfile, "{}"));
+  ASSERT_SOME(os::write(outsideProfile, "{}"));
+  ASSERT_SOME(fs::symlink(outsideProfile, symlinkEscape));
+
+  EXPECT_SOME(node::LinuxSeccompIsolatorProcess::resolveProfilePath(
+      configDir, "default.json"));
+  EXPECT_SOME(node::LinuxSeccompIsolatorProcess::resolveProfilePath(
+      configDir, "nested/strict.json"));
+
+  // Empty, absolute, `../` parent-traversal, and symlink-escape paths fail.
+  EXPECT_ERROR(node::LinuxSeccompIsolatorProcess::resolveProfilePath(
+      configDir, ""));
+  EXPECT_ERROR(node::LinuxSeccompIsolatorProcess::resolveProfilePath(
+      configDir, outsideProfile));
+  EXPECT_ERROR(node::LinuxSeccompIsolatorProcess::resolveProfilePath(
+      configDir, "../profiles-outside/unconfined.json"));
+  EXPECT_ERROR(node::LinuxSeccompIsolatorProcess::resolveProfilePath(
+      configDir, "escape.json"));
+
+  os::rmdir(tempRoot.get(), true);
 }
 
 } // namespace tests {

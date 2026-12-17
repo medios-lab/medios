@@ -55,6 +55,7 @@
 #include <stout/os/environment.hpp>
 #include <stout/os/kill.hpp>
 #include <stout/os/killtree.hpp>
+#include <stout/os/realpath.hpp>
 
 
 #include "checks/checker.hpp"
@@ -134,6 +135,7 @@ public:
       const Option<string>& _ttyNodePath,
       const Option<ContainerLaunchInfo>& _taskLaunchInfo,
       const Option<vector<gid_t>> _taskSupplementaryGroups,
+      const Option<string>& _observerAllowedPrefix,
       const FrameworkID& _frameworkId,
       const ExecutorID& _executorId,
       const Duration& _shutdownGracePeriod)
@@ -164,6 +166,7 @@ public:
       ttyNodePath(_ttyNodePath),
       taskLaunchInfo(_taskLaunchInfo),
       taskSupplementaryGroups(_taskSupplementaryGroups),
+      observerAllowedPrefix(_observerAllowedPrefix),
       frameworkId(_frameworkId),
       executorId(_executorId),
       lastTaskStatus(None()) {}
@@ -552,27 +555,118 @@ protected:
   }
 
 
+  static bool isScrubbedExecutorEnvVar(const string& name)
+  {
+    return name == "LIBPROCESS_SSL_KEY_FILE" ||
+           name == "LIBPROCESS_SSL_KEY_PASSWORD" ||
+           name == "SSL_KEY_FILE" ||
+           name == "SSL_KEY_PASSWORD" ||
+           name == "MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN";
+  }
+
+  static Option<Error> validateObserverCommandPrefix(
+      const CommandInfo& command,
+      const Option<string>& configuredAllowedPrefix)
+  {
+    const Option<string> allowedPrefix = configuredAllowedPrefix.isSome()
+      ? configuredAllowedPrefix
+      : os::getenv("MEDIOS_OBSERVER_ALLOWED_PREFIX");
+    if (allowedPrefix.isNone() || strings::trim(allowedPrefix.get()).empty()) {
+      return None();
+    }
+
+    if (command.shell()) {
+      return Error(
+          "shell observers are disabled when --observer_allowed_prefix is set");
+    }
+
+    const Result<string> canonicalPrefix =
+      os::realpath(strings::trim(allowedPrefix.get()));
+    if (!canonicalPrefix.isSome()) {
+      return Error(
+          "failed to resolve --observer_allowed_prefix '" +
+          allowedPrefix.get() + "'");
+    }
+
+    const Result<string> canonicalCommand = os::realpath(command.value());
+    if (!canonicalCommand.isSome()) {
+      return Error(
+          "failed to resolve observer executable '" + command.value() + "'");
+    }
+
+    const string prefixDir =
+      strings::remove(canonicalPrefix.get(), "/", strings::SUFFIX);
+    const bool insidePrefix =
+      canonicalCommand.get() == canonicalPrefix.get() ||
+      (!prefixDir.empty() &&
+       strings::startsWith(canonicalCommand.get(), prefixDir + "/"));
+    if (!insidePrefix) {
+      return Error(
+          "observer executable '" + canonicalCommand.get() +
+          "' is outside allowed prefix '" + canonicalPrefix.get() + "'");
+    }
+
+    return None();
+  }
+
   // An observer runs through the same launcher the task does, so it reaches
-  // the task's uid the way the task reaches it and through no second
-  // mechanism. It is given no rootfs and no task environment:
-  // `medios-containerizer launch` inherits this executor's environment when
-  // the launch info names none, which is what an observer is given
-  // (DR-041).
+  // the task's uid and capability bounds the way the task reaches them and
+  // through no second mechanism. It is given no rootfs and no task
+  // environment, while scrubbing executor-only TLS/JWT credentials (DR-041).
   static Try<Subprocess> launchObserverSubprocess(
       const TaskObserver& observer,
       const string& stderrPath,
       const string& launcherDir,
       const Option<string>& user,
+      const Option<CapabilityInfo>& effectiveCapabilities,
+      const Option<CapabilityInfo>& boundingCapabilities,
+      const Option<vector<gid_t>>& taskSupplementaryGroups,
+      const Option<string>& observerAllowedPrefix,
       const string& sandboxDirectory)
   {
+    Option<Error> prefixError =
+      validateObserverCommandPrefix(observer.command(), observerAllowedPrefix);
+    if (prefixError.isSome()) {
+      return Error(prefixError->message);
+    }
+
     MediosContainerizerLaunch::Flags launchFlags;
 
     ContainerLaunchInfo launchInfo;
     launchInfo.mutable_command()->CopyFrom(observer.command());
     launchInfo.set_working_directory(sandboxDirectory);
 
+    Environment scrubbedEnvironment;
+    foreachpair (const string& name, const string& value, os::environment()) {
+      if (isScrubbedExecutorEnvVar(name)) {
+        continue;
+      }
+
+      Environment::Variable* variable = scrubbedEnvironment.add_variables();
+      variable->set_name(name);
+      variable->set_type(Environment::Variable::VALUE);
+      variable->set_value(value);
+    }
+    launchInfo.mutable_environment()->CopyFrom(scrubbedEnvironment);
+
     if (user.isSome()) {
       launchInfo.set_user(user.get());
+    }
+
+    if (effectiveCapabilities.isSome()) {
+      launchInfo.mutable_effective_capabilities()->CopyFrom(
+          effectiveCapabilities.get());
+    }
+
+    if (boundingCapabilities.isSome()) {
+      launchInfo.mutable_bounding_capabilities()->CopyFrom(
+          boundingCapabilities.get());
+    }
+
+    if (taskSupplementaryGroups.isSome()) {
+      foreach (gid_t gid, taskSupplementaryGroups.get()) {
+        launchInfo.add_supplementary_groups(gid);
+      }
     }
 
     launchFlags.launch_info = JSON::protobuf(launchInfo);
@@ -590,6 +684,119 @@ protected:
         Subprocess::PATH(os::DEV_NULL),
         Subprocess::PIPE(),
         Subprocess::PATH(stderrPath),
+        &launchFlags,
+        None(),
+        None(),
+        {},
+        {Subprocess::ChildHook::SETSID()});
+  }
+
+  static Try<Subprocess> launchCheckSubprocess(
+      const CommandInfo& checkCommand,
+      const string& launcherDir,
+      const Environment& checkEnvironment,
+      const Option<string>& user,
+      const Option<string>& rootfs,
+      pid_t taskPid,
+      const Option<string>& sandboxDirectory,
+      const Option<string>& workingDirectory,
+      const Option<CapabilityInfo>& effectiveCapabilities,
+      const Option<CapabilityInfo>& boundingCapabilities,
+      const Option<ContainerLaunchInfo>& taskLaunchInfo,
+      const Option<vector<gid_t>>& taskSupplementaryGroups)
+  {
+    node::MediosContainerizerLaunch::Flags launchFlags;
+
+    ContainerLaunchInfo launchInfo;
+    launchInfo.mutable_command()->CopyFrom(checkCommand);
+    launchInfo.mutable_environment()->CopyFrom(checkEnvironment);
+
+    if (rootfs.isSome()) {
+#ifdef __linux__
+      if (geteuid() != 0) {
+        return Error("The command executor requires root with rootfs");
+      }
+
+      // Enter the running task's already-prepared mount namespace instead of
+      // re-unsharing or replaying one-time rootfs mounts, symlinks, placements,
+      // and pre-exec commands.
+      launchFlags.namespace_mnt_target = taskPid;
+#else
+      (void) taskPid;
+      return Error("Not expecting root volume with non-linux platform");
+#endif // __linux__
+
+      CHECK_SOME(sandboxDirectory);
+      launchInfo.set_working_directory(workingDirectory.isSome()
+        ? workingDirectory.get()
+        : sandboxDirectory.get());
+    } else {
+      (void) taskPid;
+      if (workingDirectory.isSome()) {
+        launchInfo.set_working_directory(workingDirectory.get());
+      }
+    }
+
+    if (user.isSome()) {
+      launchInfo.set_user(user.get());
+    }
+
+    if (effectiveCapabilities.isSome()) {
+      launchInfo.mutable_effective_capabilities()->CopyFrom(
+          effectiveCapabilities.get());
+    }
+
+    if (boundingCapabilities.isSome()) {
+      launchInfo.mutable_bounding_capabilities()->CopyFrom(
+          boundingCapabilities.get());
+    }
+
+    // Carry only per-process security/resource constraints, never one-time
+    // container filesystem setup (`mounts`, `file_operations`, `placements`,
+    // `masked_paths`, `pre_exec_commands`, or `clone_namespaces`).
+    if (taskLaunchInfo.isSome()) {
+      if (taskLaunchInfo->has_rlimits()) {
+        launchInfo.mutable_rlimits()->CopyFrom(taskLaunchInfo->rlimits());
+      }
+      if (taskLaunchInfo->has_seccomp_profile()) {
+        launchInfo.mutable_seccomp_profile()->CopyFrom(
+            taskLaunchInfo->seccomp_profile());
+      }
+      if (taskLaunchInfo->has_no_new_privileges()) {
+        launchInfo.set_no_new_privileges(
+            taskLaunchInfo->no_new_privileges());
+      }
+    }
+
+    if (taskSupplementaryGroups.isSome()) {
+      foreach (gid_t gid, taskSupplementaryGroups.get()) {
+        launchInfo.add_supplementary_groups(gid);
+      }
+    }
+
+    launchFlags.launch_info = JSON::protobuf(launchInfo);
+
+    string initPath = path::join(launcherDir, MEDIOS_CONTAINERIZER);
+#ifdef ENABLE_LAUNCHER_SEALING
+    Try<int_fd> memFd = memfd::cloneSealedFile(initPath);
+    if (memFd.isError()) {
+      return Error(
+          "Failed to clone a sealed file '" + initPath + "' in memory: " +
+          memFd.error());
+    }
+    initPath = "/proc/self/fd/" + stringify(memFd.get());
+#endif // ENABLE_LAUNCHER_SEALING
+
+    vector<string> argv(2);
+    argv[0] = MEDIOS_CONTAINERIZER;
+    argv[1] = MediosContainerizerLaunch::NAME;
+
+    return subprocess(
+        initPath,
+        argv,
+        Subprocess::PATH(os::DEV_NULL),
+        Subprocess::FD(STDERR_FILENO),
+        Subprocess::FD(STDERR_FILENO),
         &launchFlags,
         None(),
         None(),
@@ -719,12 +926,9 @@ protected:
     hashmap<string, Environment::Variable> environment;
 
     foreachpair (const string& name, const string& value, os::environment()) {
-      // Do not propagate the executor's TLS private key path or password into
-      // the user task's environment (#636).
-      if (name == "LIBPROCESS_SSL_KEY_FILE" ||
-          name == "LIBPROCESS_SSL_KEY_PASSWORD" ||
-          name == "SSL_KEY_FILE" ||
-          name == "SSL_KEY_PASSWORD") {
+      // Do not propagate the executor's TLS private key, password, or JWT
+      // authentication token into the user task's environment (#636).
+      if (isScrubbedExecutorEnvVar(name)) {
         continue;
       }
 
@@ -834,20 +1038,59 @@ protected:
 
     LOG(INFO) << "Forked command at " << pid.get();
 
-    if (task.has_check()) {
-      vector<string> namespaces;
-      if (rootfs.isSome() &&
-          task.check().type() == CheckInfo::COMMAND) {
-        // Make sure command checks are run from the task's mount namespace.
-        // Otherwise if rootfs is specified the command binary may not be
-        // available in the executor.
-        //
-        // NOTE: The command executor shares the network namespace
-        // with its task, hence no need to enter it explicitly.
-        namespaces.push_back("mnt");
-      }
+    auto buildCheckLauncher =
+      [this, launchEnvironment]()
+        -> lambda::function<Try<Subprocess>(const CommandInfo&)> {
+      const string _launcherDir = launcherDir;
+      const Option<string> _user = user;
+      const Option<string> _rootfs = rootfs;
+      const Option<string> _sandboxDirectory = sandboxDirectory;
+      const Option<string> _workingDirectory = workingDirectory;
+      const Option<CapabilityInfo> _effectiveCapabilities =
+        effectiveCapabilities;
+      const Option<CapabilityInfo> _boundingCapabilities =
+        boundingCapabilities;
+      const Option<ContainerLaunchInfo> _taskLaunchInfo = taskLaunchInfo;
+      const Option<vector<gid_t>> _taskSupplementaryGroups =
+        taskSupplementaryGroups;
+      const pid_t _taskPid = pid.get();
 
-      const checks::runtime::Plain plainRuntime{namespaces, pid.get()};
+      return [=](const CommandInfo& checkCommand) -> Try<Subprocess> {
+        hashmap<string, Environment::Variable> merged;
+        foreach (const Environment::Variable& variable,
+                 launchEnvironment.variables()) {
+          merged[variable.name()] = variable;
+        }
+        foreach (const Environment::Variable& variable,
+                 checkCommand.environment().variables()) {
+          if (variable.type() != Environment::Variable::SECRET) {
+            merged[variable.name()] = variable;
+          }
+        }
+        Environment checkEnv;
+        foreachvalue (const Environment::Variable& variable, merged) {
+          checkEnv.add_variables()->CopyFrom(variable);
+        }
+
+        return launchCheckSubprocess(
+            checkCommand,
+            _launcherDir,
+            checkEnv,
+            _user,
+            _rootfs,
+            _taskPid,
+            _sandboxDirectory,
+            _workingDirectory,
+            _effectiveCapabilities,
+            _boundingCapabilities,
+            _taskLaunchInfo,
+            _taskSupplementaryGroups);
+      };
+    };
+
+    if (task.has_check()) {
+      const checks::runtime::Plain plainRuntime{
+          {}, pid.get(), buildCheckLauncher()};
       Try<Owned<checks::Checker>> _checker =
         checks::Checker::create(
             task.check(),
@@ -865,19 +1108,8 @@ protected:
     }
 
     if (task.has_health_check()) {
-      vector<string> namespaces;
-      if (rootfs.isSome() &&
-          task.health_check().type() == HealthCheck::COMMAND) {
-        // Make sure command health checks are run from the task's mount
-        // namespace. Otherwise if rootfs is specified the command binary
-        // may not be available in the executor.
-        //
-        // NOTE: The command executor shares the network namespace
-        // with its task, hence no need to enter it explicitly.
-        namespaces.push_back("mnt");
-      }
-
-      const checks::runtime::Plain plainRuntime{namespaces, pid.get()};
+      const checks::runtime::Plain plainRuntime{
+          {}, pid.get(), buildCheckLauncher()};
       Try<Owned<checks::HealthChecker>> _healthChecker =
         checks::HealthChecker::create(
             task.health_check(),
@@ -903,14 +1135,27 @@ protected:
 
       const string launcher = launcherDir;
       const Option<string> taskUser = user;
+      const Option<CapabilityInfo> effCaps = effectiveCapabilities;
+      const Option<CapabilityInfo> bndCaps = boundingCapabilities;
+      const Option<vector<gid_t>> suppGroups = taskSupplementaryGroups;
+      const Option<string> allowedPrefix = observerAllowedPrefix;
       const string sandbox = os::getcwd();
 
       observers->launch(
-          [launcher, taskUser, sandbox](
+          [launcher, taskUser, effCaps, bndCaps, suppGroups, allowedPrefix,
+           sandbox](
               const TaskObserver& declaration,
               const string& stderrPath) {
             return launchObserverSubprocess(
-                declaration, stderrPath, launcher, taskUser, sandbox);
+                declaration,
+                stderrPath,
+                launcher,
+                taskUser,
+                effCaps,
+                bndCaps,
+                suppGroups,
+                allowedPrefix,
+                sandbox);
           });
 
       LOG(INFO) << "Started " << observers->running().size() << " of "
@@ -1518,10 +1763,7 @@ private:
     // work command.
     Environment executorEnvironment;
     foreachpair (const string& name, const string& value, os::environment()) {
-      if (name == "LIBPROCESS_SSL_KEY_FILE" ||
-          name == "LIBPROCESS_SSL_KEY_PASSWORD" ||
-          name == "SSL_KEY_FILE" ||
-          name == "SSL_KEY_PASSWORD") {
+      if (isScrubbedExecutorEnvVar(name)) {
         continue;
       }
 
@@ -2049,6 +2291,7 @@ private:
   Option<string> ttyNodePath;
   Option<ContainerLaunchInfo> taskLaunchInfo;
   Option<vector<gid_t>> taskSupplementaryGroups;
+  Option<string> observerAllowedPrefix;
   const FrameworkID frameworkId;
   const ExecutorID executorId;
   Owned<MediosBase> medios;
@@ -2125,6 +2368,10 @@ public:
         "Directory path of Medios binaries.",
         PKGLIBEXECDIR);
 
+    add(&Flags::observer_allowed_prefix,
+        "observer_allowed_prefix",
+        "Canonical host directory prefix restricting observer executables.");
+
     // TODO(nnielsen): Add 'prefix' option to enable replacing
     // 'sh -c' with user specified wrapper.
   }
@@ -2141,6 +2388,7 @@ public:
   Option<JSON::Object> task_launch_info;
   Option<vector<gid_t>> task_supplementary_groups;
   string launcher_dir;
+  Option<string> observer_allowed_prefix;
 };
 
 
@@ -2233,6 +2481,7 @@ int main(int argc, char** argv)
           flags.tty_node_path,
           task_launch_info,
           flags.task_supplementary_groups,
+          flags.observer_allowed_prefix,
           frameworkId,
           executorId,
           shutdownGracePeriod));

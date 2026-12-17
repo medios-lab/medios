@@ -325,4 +325,76 @@ TEST_F(ControllerSmokeTest, StartsAndServesVersion)
   EXPECT_TRUE(stopController()) << logs;
 }
 
+
+TEST_F(ControllerSmokeTest, RefusesPlaintextFallbackWhenSslEnabledEnvIsSet)
+{
+  int pipeFds[2];
+  ASSERT_EQ(0, pipe(pipeFds)) << errnoMessage();
+  ASSERT_TRUE(setNonBlock(pipeFds[0])) << errnoMessage();
+
+  workDir = std::filesystem::temp_directory_path() /
+    ("medios-ai-controller-ssl-guard-" + std::to_string(getpid()));
+  std::filesystem::remove_all(workDir);
+  std::filesystem::create_directories(workDir);
+
+  vector<string> args = {
+    MEDIOS_CONTROLLER_BINARY,
+    "--ip=127.0.0.1",
+    "--port=0",
+    "--registry=in_memory",
+    "--work_dir=" + workDir.string(),
+    "--logbufsecs=0"
+  };
+
+  controllerPid = fork();
+  ASSERT_GE(controllerPid, 0) << errnoMessage();
+
+  if (controllerPid == 0) {
+    close(pipeFds[0]);
+    dup2(pipeFds[1], STDOUT_FILENO);
+    dup2(pipeFds[1], STDERR_FILENO);
+    close(pipeFds[1]);
+
+    setenv("LIBPROCESS_SSL_ENABLED", "true", 1);
+
+    vector<char*> argv;
+    for (string& arg : args) {
+      argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+
+    execv(args.front().c_str(), argv.data());
+    _exit(127);
+  }
+
+  close(pipeFds[1]);
+  logFd = pipeFds[0];
+
+  const steady_clock::time_point deadline = steady_clock::now() + TEST_TIMEOUT;
+  int status = 0;
+  bool exited = false;
+  while (steady_clock::now() < deadline) {
+    logs += readAvailable(logFd);
+    pid_t result = waitpid(controllerPid, &status, WNOHANG);
+    if (result == controllerPid) {
+      controllerPid = -1;
+      exited = true;
+      break;
+    }
+    std::this_thread::sleep_for(milliseconds(50));
+  }
+  logs += readAvailable(logFd);
+
+  ASSERT_TRUE(exited) << "Expected unverified SSL startup to fail closed:\n" << logs;
+  ASSERT_TRUE(WIFEXITED(status)) << logs;
+  EXPECT_NE(0, WEXITSTATUS(status)) << logs;
+#ifdef USE_SSL_SOCKET
+  EXPECT_NE(string::npos, logs.find("requires peer verification on both sides"))
+    << logs;
+#else
+  EXPECT_NE(string::npos, logs.find("refusing to fall back to plaintext"))
+    << logs;
+#endif
+}
+
 } // namespace

@@ -41,6 +41,8 @@
 
 #include <medios/docker/spec.hpp>
 
+#include "common/command_utils.hpp"
+
 #include "uri/utils.hpp"
 
 #include "uri/fetchers/docker.hpp"
@@ -110,9 +112,9 @@ static Future<http::Response> curl(
     const Option<Duration>& stallTimeout,
     int redirectsRemaining = kMaxRedirects)
 {
-  Option<Error> targetError = uri::validateUrlTarget(uri);
-  if (targetError.isSome()) {
-    return Failure(targetError->message);
+  Try<Option<string>> curlPin = uri::resolveCurlPin(uri);
+  if (curlPin.isError()) {
+    return Failure(curlPin.error());
   }
 
   static process::Once* initialized = new process::Once();
@@ -145,6 +147,11 @@ static Future<http::Response> curl(
   // versions are also old enough to not default to HTTP/2.
   if (http11) {
     argv.push_back("--http1.1");
+  }
+
+  if (curlPin->isSome()) {
+    argv.push_back("--resolve");
+    argv.push_back(curlPin->get());
   }
 
   // Add additional headers.
@@ -321,9 +328,9 @@ static Future<int> download(
     const Option<Duration>& stallTimeout,
     int redirectsRemaining = kMaxRedirects)
 {
-  Option<Error> targetError = uri::validateUrlTarget(uri);
-  if (targetError.isSome()) {
-    return Failure(targetError->message);
+  Try<Option<string>> curlPin = uri::resolveCurlPin(uri);
+  if (curlPin.isError()) {
+    return Failure(curlPin.error());
   }
 
   vector<string> argv = {
@@ -347,6 +354,11 @@ static Future<int> download(
   if (stallTimeout.isSome()) {
     argv.push_back("-y");
     argv.push_back(std::to_string(static_cast<long>(stallTimeout->secs())));
+  }
+
+  if (curlPin->isSome()) {
+    argv.push_back("--resolve");
+    argv.push_back(curlPin->get());
   }
 
   argv.push_back(uri);
@@ -481,23 +493,28 @@ static http::Headers getAuthHeaderBasic(
     ? uri.host() + ":" + stringify(uri.port())
     : uri.host();
 
-  foreachpair (const string& key, const spec::Config::Auth& value, auths) {
-    // Handle domains including 'docker.io' as a special case,
-    // because the url is set differently for different version
-    // of docker default registry, but all of them should depend
-    // on the same default namespace 'docker.io'. Please see:
-    // https://github.com/docker/docker/blob/master/registry/config.go#L34
-    const bool isDocker =
-      strings::contains(uri.host(), "docker.io") &&
-      strings::contains(key, "docker.io");
+  auto isDockerIoDomain = [](const string& candidate) {
+    string host = strings::lower(strings::trim(candidate));
+    const size_t colon = host.find(':');
+    if (colon != string::npos) {
+      host = host.substr(0, colon);
+    }
+    while (!host.empty() && host.back() == '.') {
+      host.pop_back();
+    }
+    return host == "docker.io" || strings::endsWith(host, ".docker.io");
+  };
 
-    // Should not use 'http::URL::parse()' here, since many
-    // registry domain recorded in docker config file does
-    // not start with 'https://' or 'http://'. They are pure
-    // domain only (e.g., 'quay.io', 'localhost:5000').
-    // Please see 'ResolveAuthConfig()' in:
-    // https://github.com/docker/docker/blob/master/registry/auth.go
-    if (isDocker || (registry == spec::parseAuthUrl(key))) {
+  foreachpair (const string& key, const spec::Config::Auth& value, auths) {
+    // Handle Official Docker Hub domains ('docker.io' and '*.docker.io')
+    // along domain boundaries so unrelated domains containing 'docker.io'
+    // as a substring never receive Docker Hub credentials.
+    const string keyRegistry = spec::parseAuthUrl(key);
+    const bool isDocker =
+      isDockerIoDomain(uri.host()) &&
+      isDockerIoDomain(keyRegistry);
+
+    if (isDocker || (registry == keyRegistry)) {
       if (value.has_auth()) {
         headers["Authorization"] = "Basic " + value.auth();
         break;
@@ -796,7 +813,7 @@ Future<Nothing> DockerFetcherPluginProcess::fetch(
     return Failure("Registry host (uri.host) is not specified");
   }
 
-  Option<Error> targetError = uri::validateNetworkTarget(uri);
+  Option<Error> targetError = uri::validateNetworkTarget(uri, false);
   if (targetError.isSome()) {
     return Failure(targetError->message);
   }
@@ -1114,6 +1131,49 @@ Future<Nothing> DockerFetcherPluginProcess::fetchBlobs(
 }
 
 
+static Future<Nothing> verifyDownloadedBlobDigest(
+    const URI& blobUri,
+    const string& directory)
+{
+  string blobSum;
+  const auto lastSlash = blobUri.path().find_last_of('/');
+  if (lastSlash == string::npos) {
+    blobSum = blobUri.path();
+  } else {
+    blobSum = blobUri.path().substr(lastSlash + 1);
+  }
+
+  const string blobPath =
+    DockerFetcherPlugin::getBlobPath(directory, blobSum);
+
+  if (!strings::startsWith(blobSum, "sha256:")) {
+    os::rm(blobPath);
+    return Failure(
+        "Unsupported or missing SHA-256 digest for Docker blob '" +
+        blobSum + "'");
+  }
+
+  const string expectedHex = strings::lower(blobSum.substr(strlen("sha256:")));
+  if (expectedHex.size() != 64) {
+    os::rm(blobPath);
+    return Failure(
+        "Malformed SHA-256 digest length for Docker blob '" + blobSum + "'");
+  }
+
+  return internal::command::sha256(Path(blobPath))
+    .then([blobSum, expectedHex, blobPath](
+              const string& actualHex) -> Future<Nothing> {
+      if (strings::lower(strings::trim(actualHex)) != expectedHex) {
+        os::rm(blobPath);
+        return Failure(
+            "SHA-256 digest mismatch for Docker blob '" + blobSum +
+            "': computed 'sha256:" + strings::trim(actualHex) + "'");
+      }
+      return Nothing();
+    });
+}
+
+
 Future<Nothing> DockerFetcherPluginProcess::fetchBlob(
     const URI& uri,
     const string& directory,
@@ -1137,7 +1197,7 @@ Future<Nothing> DockerFetcherPluginProcess::fetchBlob(
       }
 
       if (code == http::Status::OK) {
-        return Nothing();
+        return verifyDownloadedBlobDigest(blobUri, directory);
       }
 
       return Failure(
@@ -1178,7 +1238,7 @@ Future<Nothing> DockerFetcherPluginProcess::_fetchBlob(
               stallTimeout)
             .then(defer(self(), [=](int code) -> Future<Nothing> {
               if (code == http::Status::OK) {
-                return Nothing();
+                return verifyDownloadedBlobDigest(blobUri, directory);
               }
 
               return Failure(

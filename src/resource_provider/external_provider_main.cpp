@@ -307,6 +307,21 @@ public:
         "secret",
         "Optional HTTP Basic auth secret for /api/v1/resource_provider.");
 
+    add(&ProviderFlags::admin_token,
+        "admin_token",
+        "Optional inbound bearer token required on POST /provider/refill and "
+        "POST /provider/rollover (or set MEDIOS_ERP_ADMIN_TOKEN).");
+
+    add(&ProviderFlags::settle_token,
+        "settle_token",
+        "Optional inbound bearer token required on POST /provider/settle "
+        "(or set MEDIOS_ERP_SETTLE_TOKEN).");
+
+    add(&ProviderFlags::authenticate_state,
+        "authenticate_state",
+        "Require --admin_token on GET /state and GET /provider/state.",
+        false);
+
     add(&ProviderFlags::version,
         "version",
         "Print version and exit.",
@@ -326,6 +341,9 @@ public:
   string content_type;
   Option<string> principal;
   Option<string> secret;
+  Option<string> admin_token;
+  Option<string> settle_token;
+  bool authenticate_state = false;
   bool version = false;
 };
 
@@ -586,7 +604,8 @@ private:
     out.values["gross_capacity"] = ledger_.grossCapacity();
     out.values["available_capacity"] = avail;
     out.values["available_balance"] = avail;
-    out.values["claims"] = ledger_.toJsonArray();
+    out.values["active_claims_count"] = ledger_.activeClaimsCount();
+    out.values["settled_claims_count"] = ledger_.settledClaimsCount();
     return out;
   }
 
@@ -620,8 +639,10 @@ private:
 
   Try<Nothing> _refill(double newGrossCapacity)
   {
-    if (newGrossCapacity < 0.0) {
-      return Error("Capacity must be non-negative");
+    if (!std::isfinite(newGrossCapacity) ||
+        newGrossCapacity < 0.0 ||
+        newGrossCapacity > 9e15) {
+      return Error("Capacity must be finite, non-negative, and <= 9e15");
     }
 
     ledger_.setGrossCapacity(newGrossCapacity);
@@ -643,8 +664,10 @@ private:
     if (newEpoch.empty()) {
       return Error("New epoch must be non-empty");
     }
-    if (newGrossCapacity < 0.0) {
-      return Error("Capacity must be non-negative");
+    if (!std::isfinite(newGrossCapacity) ||
+        newGrossCapacity < 0.0 ||
+        newGrossCapacity > 9e15) {
+      return Error("Capacity must be finite, non-negative, and <= 9e15");
     }
 
     ledger_.rollover(newEpoch, newGrossCapacity);
@@ -939,10 +962,16 @@ private:
 class ProviderControlProcess : public Process<ProviderControlProcess>
 {
 public:
-  explicit ProviderControlProcess(
-      const hashmap<string, ExternalPoolActor*>& pools)
+  ProviderControlProcess(
+      const hashmap<string, ExternalPoolActor*>& pools,
+      const Option<string>& adminToken,
+      const Option<string>& settleToken,
+      bool authenticateState)
     : ProcessBase("provider"),
-      pools_(pools) {}
+      pools_(pools),
+      adminToken_(adminToken),
+      settleToken_(settleToken),
+      authenticateState_(authenticateState) {}
 
   Future<Response> queryState(const Request& req)
   {
@@ -967,10 +996,52 @@ protected:
   }
 
 private:
+  static bool constantTimeEquals(const string& a, const string& b)
+  {
+    volatile unsigned char diff =
+      static_cast<unsigned char>(a.size() != b.size());
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+      diff |= static_cast<unsigned char>(a[i]) ^
+              static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0 && a.size() == b.size();
+  }
+
+  static bool verifyBearerOrHeaderToken(
+      const Request& req,
+      const Option<string>& expectedToken,
+      const string& customHeader)
+  {
+    if (expectedToken.isNone()) {
+      return true;
+    }
+
+    Option<string> candidate;
+    const Option<string> authHeader = req.headers.get("Authorization");
+    if (authHeader.isSome() &&
+        strings::startsWith(authHeader.get(), "Bearer ")) {
+      candidate = strings::trim(authHeader->substr(strlen("Bearer ")));
+    } else if (req.headers.contains(customHeader)) {
+      candidate = strings::trim(req.headers.at(customHeader));
+    }
+
+    if (candidate.isNone()) {
+      return false;
+    }
+
+    return constantTimeEquals(candidate.get(), expectedToken.get());
+  }
+
   Future<Response> handleState(const Request& req)
   {
     if (req.method != "GET") {
       return MethodNotAllowed({"GET"}, req.method);
+    }
+
+    if (authenticateState_ &&
+        !verifyBearerOrHeaderToken(req, adminToken_, "X-Medios-Admin-Token")) {
+      return process::http::Unauthorized({"Bearer realm=\"medios-erp-admin\""});
     }
 
     vector<Future<JSON::Object>> futures;
@@ -1000,6 +1071,12 @@ private:
   {
     if (req.method != "POST") {
       return MethodNotAllowed({"POST"}, req.method);
+    }
+
+    if (!verifyBearerOrHeaderToken(
+            req, settleToken_, "X-Medios-Settle-Token")) {
+      return process::http::Unauthorized(
+          {"Bearer realm=\"medios-erp-settle\""});
     }
 
     Try<JSON::Object> body = JSON::parse<JSON::Object>(req.body);
@@ -1047,6 +1124,10 @@ private:
       return MethodNotAllowed({"POST"}, req.method);
     }
 
+    if (!verifyBearerOrHeaderToken(req, adminToken_, "X-Medios-Admin-Token")) {
+      return process::http::Unauthorized({"Bearer realm=\"medios-erp-admin\""});
+    }
+
     Try<JSON::Object> body = JSON::parse<JSON::Object>(req.body);
     if (body.isError()) {
       return BadRequest("Invalid JSON body: " + body.error());
@@ -1078,6 +1159,10 @@ private:
       return MethodNotAllowed({"POST"}, req.method);
     }
 
+    if (!verifyBearerOrHeaderToken(req, adminToken_, "X-Medios-Admin-Token")) {
+      return process::http::Unauthorized({"Bearer realm=\"medios-erp-admin\""});
+    }
+
     Try<JSON::Object> body = JSON::parse<JSON::Object>(req.body);
     if (body.isError()) {
       return BadRequest("Invalid JSON body: " + body.error());
@@ -1106,6 +1191,9 @@ private:
   }
 
   hashmap<string, ExternalPoolActor*> pools_;
+  Option<string> adminToken_;
+  Option<string> settleToken_;
+  bool authenticateState_ = false;
 };
 
 
@@ -1255,7 +1343,54 @@ int main(int argc, char** argv)
     process::spawn(actor.get());
   }
 
-  ProviderControlProcess control(poolMap);
+  Option<string> adminToken;
+  if (flags.admin_token.isSome()) {
+    const string trimmed = strings::trim(flags.admin_token.get());
+    if (trimmed.empty()) {
+      cerr << "--admin_token cannot be empty or whitespace" << endl;
+      return EXIT_FAILURE;
+    }
+    adminToken = trimmed;
+  } else {
+    const Option<string> envAdminToken = os::getenv("MEDIOS_ERP_ADMIN_TOKEN");
+    if (envAdminToken.isSome()) {
+      const string trimmed = strings::trim(envAdminToken.get());
+      if (trimmed.empty()) {
+        cerr << "MEDIOS_ERP_ADMIN_TOKEN cannot be empty or whitespace" << endl;
+        return EXIT_FAILURE;
+      }
+      adminToken = trimmed;
+    }
+  }
+
+  Option<string> settleToken;
+  if (flags.settle_token.isSome()) {
+    const string trimmed = strings::trim(flags.settle_token.get());
+    if (trimmed.empty()) {
+      cerr << "--settle_token cannot be empty or whitespace" << endl;
+      return EXIT_FAILURE;
+    }
+    settleToken = trimmed;
+  } else {
+    const Option<string> envSettleToken = os::getenv("MEDIOS_ERP_SETTLE_TOKEN");
+    if (envSettleToken.isSome()) {
+      const string trimmed = strings::trim(envSettleToken.get());
+      if (trimmed.empty()) {
+        cerr << "MEDIOS_ERP_SETTLE_TOKEN cannot be empty or whitespace" << endl;
+        return EXIT_FAILURE;
+      }
+      settleToken = trimmed;
+    }
+  }
+
+  if (flags.authenticate_state && adminToken.isNone()) {
+    cerr << "--authenticate_state=true requires --admin_token or "
+         << "MEDIOS_ERP_ADMIN_TOKEN" << endl;
+    return EXIT_FAILURE;
+  }
+
+  ProviderControlProcess control(
+      poolMap, adminToken, settleToken, flags.authenticate_state);
   process::spawn(&control);
 
   RootStateProcess rootState(&control);

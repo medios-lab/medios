@@ -63,6 +63,7 @@ public:
   Duration fetcher_stall_timeout;
   bool fetcher_allow_local_uris;
   Option<std::string> fetcher_allowed_local_uri_prefix;
+  Option<std::string> observer_allowed_prefix;
   std::string work_dir;
   std::string runtime_dir;
   std::string launcher_dir;

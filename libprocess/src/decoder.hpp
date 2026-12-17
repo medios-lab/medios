@@ -274,11 +274,8 @@ private:
       }
       decoder->request->body = decompressed.get();
 
-      CHECK_LE(static_cast<long>(decoder->request->body.length()),
-        std::numeric_limits<char>::max());
-
       decoder->request->headers["Content-Length"] =
-        static_cast<char>(decoder->request->body.length());
+        stringify(decoder->request->body.length());
     }
 
     decoder->requests.push_back(decoder->request);
@@ -476,11 +473,8 @@ private:
       }
       decoder->response->body = decompressed.get();
 
-      CHECK_LE(static_cast<long>(decoder->response->body.length()),
-        std::numeric_limits<char>::max());
-
       decoder->response->headers["Content-Length"] =
-        static_cast<char>(decoder->response->body.length());
+        stringify(decoder->response->body.length());
     }
 
     decoder->responses.push_back(decoder->response);

@@ -439,6 +439,7 @@ public:
       const NodeID& nodeId);
 
   void statusUpdate(
+      const process::UPID& from,
       StatusUpdateMessage&& statusUpdateMessage);
 
   void reconcileTasks(
@@ -446,6 +447,7 @@ public:
       ReconcileTasksMessage&& reconcileTasksMessage);
 
   void updateOperationStatus(
+      const process::UPID& from,
       UpdateOperationStatusMessage&& update);
 
   void exitedExecutor(
@@ -455,7 +457,9 @@ public:
       const ExecutorID& executorId,
       int32_t status);
 
-  void updateNode(UpdateNodeMessage&& message);
+  void updateNode(
+      const process::UPID& from,
+      UpdateNodeMessage&& message);
 
   void updateUnavailability(
       const MachineID& machineId,

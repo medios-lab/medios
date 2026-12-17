@@ -30,6 +30,7 @@
 #include <medios/type_utils.hpp>
 
 #include <stout/gtest.hpp>
+#include <stout/gzip.hpp>
 #include <stout/json.hpp>
 #include <stout/jsonify.hpp>
 #include <stout/stringify.hpp>
@@ -203,6 +204,81 @@ TEST_F(TaskObserverRecordTest, NoObserversAreNotRendered)
   ASSERT_SOME(rendered);
 
   EXPECT_NONE(rendered->find<JSON::Array>("observers"));
+}
+
+
+TEST_F(TaskObserverRecordTest, RedactsSecretValuesInRenderedCommandEnvironment)
+{
+  TaskInfo info = taskInfo();
+  Environment::Variable* secretVar =
+    info.mutable_command()->mutable_environment()->add_variables();
+  secretVar->set_name("API_KEY");
+  secretVar->set_type(Environment::Variable::SECRET);
+  secretVar->mutable_secret()->set_type(Secret::VALUE);
+  secretVar->mutable_secret()->mutable_value()->set_data("top-secret-token-99");
+
+  Environment::Variable* plainVar =
+    info.mutable_command()->mutable_environment()->add_variables();
+  plainVar->set_name("PUBLIC_MODE");
+  plainVar->set_type(Environment::Variable::VALUE);
+  plainVar->set_value("demo");
+
+  const CommandInfo& cmd = info.command();
+  std::ostringstream out;
+  out << jsonify([&cmd](JSON::ObjectWriter* writer) {
+    medios::json(writer, cmd);
+  });
+  const string renderedJson = out.str();
+  // `Secret::Value.data` is a protobuf `bytes` field (base64-encoded in JSON),
+  // so verify neither the raw secret nor its base64 appears, and that
+  // base64("<REDACTED>") == "PFJFREFDVEVEPg==" is emitted instead.
+  EXPECT_EQ(string::npos, renderedJson.find("top-secret-token-99"))
+    << renderedJson;
+  EXPECT_EQ(string::npos, renderedJson.find("dG9wLXNlY3JldC10b2tlbi05OQ=="))
+    << renderedJson;
+  EXPECT_NE(string::npos, renderedJson.find("PFJFREFDVEVEPg=="))
+    << renderedJson;
+  EXPECT_NE(string::npos, renderedJson.find("PUBLIC_MODE"))
+    << renderedJson;
+}
+
+
+TEST_F(TaskObserverRecordTest, EmptyOrWhitespaceJsonFailsWithoutPointerOverflow)
+{
+  EXPECT_ERROR(JSON::parse(""));
+  EXPECT_ERROR(JSON::parse("   \t\r\n  "));
+}
+
+
+TEST_F(
+    TaskObserverRecordTest,
+    ResponseDecoderHandlesGzipPayloadExceedingSignedCharMax)
+{
+  // Compress a >256-byte incompressible-entropy payload so the compressed body
+  // itself exceeds `std::numeric_limits<char>::max()` (127 bytes), which
+  // previously crashed `ResponseDecoder` via `CHECK_LE(length, char::max())`.
+  string payload;
+  for (int i = 0; i < 20; ++i) {
+    payload += id::UUID::random().toString();
+  }
+
+  Try<string> compressed = gzip::compress(payload);
+  ASSERT_SOME(compressed);
+  ASSERT_GT(compressed->size(), 128u);
+
+  const string wireResponse =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Encoding: gzip\r\n"
+    "Content-Length: " + stringify(compressed->size()) + "\r\n"
+    "\r\n" +
+    compressed.get();
+
+  Try<std::vector<process::http::Response>> decoded =
+    process::http::decodeResponses(wireResponse);
+  ASSERT_SOME(decoded);
+  ASSERT_EQ(1u, decoded->size());
+  EXPECT_EQ(200, decoded->front().code);
+  EXPECT_EQ(payload, decoded->front().body);
 }
 
 } // namespace tests {

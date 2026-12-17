@@ -989,6 +989,197 @@ TEST_P(CommandExecutorObserverTest, KillingTheTaskKillsTheObserver)
   driver.join();
 }
 
+
+TEST_P(
+    CommandExecutorObserverTest,
+    ObserverScrubsSecretsAndEnforcesAllowedPrefix)
+{
+  Try<Owned<cluster::Controller>> controller = StartController();
+  ASSERT_SOME(controller);
+
+  Owned<ControllerDetector> detector = controller.get()->createDetector();
+
+  const string allowedDir = path::join(os::getcwd(), "allowed-observers");
+  ASSERT_SOME(os::mkdir(allowedDir));
+  const string scriptPath = path::join(allowedDir, "safe-observer.sh");
+  ASSERT_SOME(os::write(
+      scriptPath,
+      "#!/bin/sh\n"
+      "echo \"marker=${MEDIOS_OBSERVER_MARKER:-none}"
+      " ssl=${SSL_KEY_PASSWORD:-scrubbed}"
+      " jwt=${MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN:-scrubbed}\"\n"));
+  ASSERT_SOME(os::chmod(scriptPath, 0755));
+
+  node::Flags flags = observerNodeFlags();
+  flags.observer_allowed_prefix = allowedDir;
+  Try<JSON::Object> execEnv = JSON::parse<JSON::Object>(
+      R"~({"MEDIOS_OBSERVER_MARKER": "kept", "SSL_KEY_PASSWORD": "leaked"})~");
+  ASSERT_SOME(execEnv);
+  flags.executor_environment_variables = execEnv.get();
+
+  Try<MediosContainerizer*> _containerizer =
+    MediosContainerizer::create(flags, false);
+  ASSERT_SOME(_containerizer);
+  Owned<MediosContainerizer> containerizer(_containerizer.get());
+
+  Try<Owned<cluster::Node>> node =
+    StartNode(detector.get(), containerizer.get(), flags);
+  ASSERT_SOME(node);
+
+  MockScheduler sched;
+  MediosSchedulerDriver driver(
+      &sched, DEFAULT_FRAMEWORK_INFO, controller.get()->pid,
+      DEFAULT_CREDENTIAL);
+
+  EXPECT_CALL(sched, registered(&driver, _, _));
+
+  Future<vector<Offer>> offers;
+  EXPECT_CALL(sched, resourceOffers(&driver, _))
+    .WillOnce(FutureArg<1>(&offers))
+    .WillRepeatedly(Return());
+
+  driver.start();
+
+  AWAIT_READY(offers);
+  ASSERT_EQ(1u, offers->size());
+
+  TaskInfo task = createTask(
+      offers->front().node_id(), offers->front().resources(), "sleep 3");
+
+  // Task-supplied `CommandInfo.environment` must not be able to clear or
+  // override the node's `--observer_allowed_prefix` policy.
+  Environment::Variable* overrideAttempt =
+    task.mutable_command()->mutable_environment()->add_variables();
+  overrideAttempt->set_name("MEDIOS_OBSERVER_ALLOWED_PREFIX");
+  overrideAttempt->set_type(Environment::Variable::VALUE);
+  overrideAttempt->set_value("");
+
+  // 1. Shell observer must still be refused under --observer_allowed_prefix.
+  task.add_observers()->CopyFrom(declare("shellobs", "echo should-not-run"));
+
+  // 2. Non-shell observer inside canonical prefix must run with secrets scrubbed.
+  TaskObserver safeObs;
+  safeObs.set_name("safeobs");
+  safeObs.mutable_command()->set_shell(false);
+  safeObs.mutable_command()->set_value(scriptPath);
+  task.add_observers()->CopyFrom(safeObs);
+
+  vector<TaskStatus> updates;
+  process::Promise<Nothing> finished;
+  EXPECT_CALL(sched, statusUpdate(_, _))
+    .WillRepeatedly(testing::Invoke(
+        [&updates, &finished](SchedulerDriver*, const TaskStatus& status) {
+          updates.push_back(status);
+          if (status.state() == TASK_FINISHED) {
+            finished.set(Nothing());
+          }
+        }));
+
+  driver.launchTasks(offers->front().id(), {task});
+
+  AWAIT_READY(finished.future());
+
+  bool sawShellRefusal = false;
+  bool sawScrubbedSafeObs = false;
+  foreach (const TaskStatus& status, updates) {
+    if (!status.has_progress() || !status.progress().has_message()) {
+      continue;
+    }
+    const string& msg = status.progress().message();
+    if (strings::contains(
+            msg,
+            "shellobs: did not start: shell observers are disabled")) {
+      sawShellRefusal = true;
+    }
+    if (strings::contains(
+            msg,
+            "safeobs: marker=kept ssl=scrubbed jwt=scrubbed")) {
+      sawScrubbedSafeObs = true;
+    }
+  }
+
+  EXPECT_TRUE(sawShellRefusal);
+  EXPECT_TRUE(sawScrubbedSafeObs);
+
+  driver.stop();
+  driver.join();
+}
+
+
+TEST_P(CommandExecutorObserverTest, CommandCheckRunsThroughLauncherWithScrubbedEnv)
+{
+  Try<Owned<cluster::Controller>> controller = StartController();
+  ASSERT_SOME(controller);
+
+  Owned<ControllerDetector> detector = controller.get()->createDetector();
+
+  node::Flags flags = observerNodeFlags();
+  Try<JSON::Object> execEnv = JSON::parse<JSON::Object>(
+      R"~({"SSL_KEY_PASSWORD": "secret-password"})~");
+  ASSERT_SOME(execEnv);
+  flags.executor_environment_variables = execEnv.get();
+
+  Try<MediosContainerizer*> _containerizer =
+    MediosContainerizer::create(flags, false);
+  ASSERT_SOME(_containerizer);
+  Owned<MediosContainerizer> containerizer(_containerizer.get());
+
+  Try<Owned<cluster::Node>> node =
+    StartNode(detector.get(), containerizer.get(), flags);
+  ASSERT_SOME(node);
+
+  MockScheduler sched;
+  MediosSchedulerDriver driver(
+      &sched, DEFAULT_FRAMEWORK_INFO, controller.get()->pid,
+      DEFAULT_CREDENTIAL);
+
+  EXPECT_CALL(sched, registered(&driver, _, _));
+
+  Future<vector<Offer>> offers;
+  EXPECT_CALL(sched, resourceOffers(&driver, _))
+    .WillOnce(FutureArg<1>(&offers))
+    .WillRepeatedly(Return());
+
+  driver.start();
+
+  AWAIT_READY(offers);
+  ASSERT_EQ(1u, offers->size());
+
+  TaskInfo task = createTask(
+      offers->front().node_id(), offers->front().resources(), "sleep 10");
+
+  CheckInfo* check = task.mutable_check();
+  check->set_type(CheckInfo::COMMAND);
+  check->set_delay_seconds(0.0);
+  check->set_interval_seconds(0.2);
+  check->mutable_command()->mutable_command()->set_shell(true);
+  // Exits 0 iff both SSL_KEY_PASSWORD and MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN
+  // were scrubbed from the command check's environment.
+  check->mutable_command()->mutable_command()->set_value(
+      "test -z \"${SSL_KEY_PASSWORD:-}\" && "
+      "test -z \"${MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN:-}\"");
+
+  process::Promise<int> checkExitCode;
+  EXPECT_CALL(sched, statusUpdate(_, _))
+    .WillRepeatedly(testing::Invoke(
+        [&checkExitCode](SchedulerDriver*, const TaskStatus& status) {
+          if (status.has_check_status() &&
+              status.check_status().has_command() &&
+              status.check_status().command().has_exit_code()) {
+            checkExitCode.set(status.check_status().command().exit_code());
+          }
+        }));
+
+  driver.launchTasks(offers->front().id(), {task});
+
+  AWAIT_READY(checkExitCode.future());
+  EXPECT_EQ(0, checkExitCode.future().get());
+
+  driver.killTask(task.task_id());
+  driver.stop();
+  driver.join();
+}
+
 } // namespace tests {
 } // namespace internal {
 } // namespace medios {

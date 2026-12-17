@@ -24,7 +24,7 @@ services:
     volumes:
       - .:/workspace
     ports:
-      - "5050:5050"
+      - "127.0.0.1:5050:5050"
     command: >
       ./build/src/controller/medios-controller
       --ip=0.0.0.0
@@ -40,7 +40,7 @@ services:
     volumes:
       - .:/workspace
     ports:
-      - "5051:5051"
+      - "127.0.0.1:5051:5051"
     depends_on:
       - controller
     # A STORE volume needs --launcher=linux --isolation=filesystem/linux (a
@@ -55,4 +55,5 @@ services:
       --containerizers=medios
       --launcher=posix
       --isolation=
+      --launcher_dir=/workspace/build/src
       --resources=cpus:2;mem:1024;disk:1024

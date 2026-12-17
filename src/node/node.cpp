@@ -7154,8 +7154,14 @@ ExecutorInfo Node::getExecutorInfo(
   executor.mutable_command()->mutable_uris()->MergeFrom(task.command().uris());
 
   if (task.command().has_environment()) {
-    executor.mutable_command()->mutable_environment()->MergeFrom(
-        task.command().environment());
+    foreach (const Environment::Variable& variable,
+             task.command().environment().variables()) {
+      if (variable.name() == "MEDIOS_OBSERVER_ALLOWED_PREFIX") {
+        continue;
+      }
+      executor.mutable_command()->mutable_environment()->add_variables()
+        ->CopyFrom(variable);
+    }
   }
 
   // Add fields which can be relevant (depending on Authorizer) for
@@ -7199,6 +7205,13 @@ ExecutorInfo Node::getExecutorInfo(
     executor.mutable_command()->add_arguments(MEDIOS_EXECUTOR);
     executor.mutable_command()->add_arguments(
         "--launcher_dir=" + flags.launcher_dir);
+
+    if (flags.observer_allowed_prefix.isSome() &&
+        !strings::trim(flags.observer_allowed_prefix.get()).empty()) {
+      executor.mutable_command()->add_arguments(
+          "--observer_allowed_prefix=" +
+          strings::trim(flags.observer_allowed_prefix.get()));
+    }
 
     // TODO(jieyu): We should move those Medios containerizer specific
     // logic (e.g., 'hasRootfs') to Medios containerizer.
@@ -10723,6 +10736,12 @@ map<string, string> executorEnvironment(
     // been set either by the user or automatically during node startup.
     CHECK(flags.domain_socket_location.isSome());
     environment["MEDIOS_DOMAIN_SOCKET"] = *flags.domain_socket_location;
+  }
+
+  if (flags.observer_allowed_prefix.isSome() &&
+      !strings::trim(flags.observer_allowed_prefix.get()).empty()) {
+    environment["MEDIOS_OBSERVER_ALLOWED_PREFIX"] =
+      strings::trim(flags.observer_allowed_prefix.get());
   }
 
   // Set executor's shutdown grace period. If set, the customized value

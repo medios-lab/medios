@@ -662,7 +662,9 @@ target_include_directories(test_controller_smoke
   PRIVATE ${CMAKE_BINARY_DIR}/include
 )
 target_compile_definitions(test_controller_smoke
-  PRIVATE MEDIOS_CONTROLLER_BINARY="$<TARGET_FILE:medios-controller>"
+  PRIVATE
+    MEDIOS_CONTROLLER_BINARY="$<TARGET_FILE:medios-controller>"
+    $<$<BOOL:${MEDIOS_ENABLE_SSL}>:USE_SSL_SOCKET>
 )
 target_link_libraries(test_controller_smoke PRIVATE GTest::gtest_main)
 set_target_properties(test_controller_smoke PROPERTIES

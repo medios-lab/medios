@@ -1887,7 +1887,8 @@ Future<Containerizer::LaunchResult> MediosContainerizerProcess::_launch(
   if (container->config->command_info().has_environment()) {
     foreach (const Environment::Variable& variable,
              container->config->command_info().environment().variables()) {
-      if (variable.type() != Environment::Variable::SECRET) {
+      if (variable.type() != Environment::Variable::SECRET &&
+          variable.name() != "MEDIOS_OBSERVER_ALLOWED_PREFIX") {
         containerEnvironment.add_variables()->CopyFrom(variable);
       }
     }
