@@ -1472,10 +1472,13 @@ public:
       const string& _corruptDigest,
       const string& _authCorruptDigest)
     : ProcessBase("v2"),
+      sawAuthHeaderOnLastRequest(false),
       validDigest(_validDigest),
       validPayload(_validPayload),
       corruptDigest(_corruptDigest),
       authCorruptDigest(_authCorruptDigest) {}
+
+  std::atomic<bool> sawAuthHeaderOnLastRequest;
 
 protected:
   void initialize() override
@@ -1483,7 +1486,9 @@ protected:
     route(
         "/library/alpine/blobs/" + validDigest,
         None(),
-        [this](const http::Request&) -> Future<http::Response> {
+        [this](const http::Request& request) -> Future<http::Response> {
+          sawAuthHeaderOnLastRequest.store(
+              request.headers.contains("Authorization"));
           return http::OK(validPayload);
         });
 
@@ -1602,6 +1607,39 @@ TEST_F(FetcherTest, DockerFetcherVerifiesBlobDigestAndRemovesCorruptDownloads)
     EXPECT_TRUE(os::exists(goodPath));
     EXPECT_SOME_EQ(payload, os::read(goodPath));
   }
+
+  // 4. Domain-boundary auth matching: Docker Hub credentials configured for
+  //    `https://index.docker.io/v1/` must NOT be sent to `evil-docker.io`.
+  {
+    medios::uri::setHostResolverForTesting(medios::uri::HostResolver(
+        [](const string& host) -> Try<std::vector<string>> {
+          if (host == "evil-docker.io" || host == "registry-1.docker.io") {
+            return std::vector<string>{"127.0.0.1"};
+          }
+          return Error("Unexpected host '" + host + "'");
+        }));
+    struct Guard
+    {
+      ~Guard() { medios::uri::setHostResolverForTesting(None()); }
+    } guard;
+
+    const string dockerCfg =
+      "{\"auths\":{\"https://index.docker.io/v1/\":{\"auth\":\"dXNlcjpwYXNz\"}}}";
+
+    registry.sawAuthHeaderOnLastRequest.store(false);
+    const URI evilUri = medios::uri::docker::blob(
+        "library/alpine", validDigest, "evil-docker.io", "http", port);
+    AWAIT_READY(plugin.get()->fetch(
+        evilUri, path::join(os::getcwd(), "evil-blobs"), dockerCfg));
+    EXPECT_FALSE(registry.sawAuthHeaderOnLastRequest.load());
+
+    registry.sawAuthHeaderOnLastRequest.store(false);
+    const URI hubUri = medios::uri::docker::blob(
+        "library/alpine", validDigest, "registry-1.docker.io", "http", port);
+    AWAIT_READY(plugin.get()->fetch(
+        hubUri, path::join(os::getcwd(), "hub-blobs"), dockerCfg));
+    EXPECT_TRUE(registry.sawAuthHeaderOnLastRequest.load());
+  }
 }
 
 
@@ -1689,6 +1727,16 @@ TEST_F(FetcherTest, CurlFetcherPinsResolvedDnsAndValidatesRedirects)
           return std::vector<string>{"169.254.169.254"};
         }
 
+        if (host == "multi-failover.medios.test") {
+          if (callIndex == 1) {
+            // `::1` refuses immediately because libprocess bound IPv4
+            // `127.0.0.1`, proving `curl --resolve` receives the full comma-
+            // separated validated address list and fails over to `127.0.0.1`.
+            return std::vector<string>{"::1", "127.0.0.1"};
+          }
+          return std::vector<string>{"169.254.169.254"};
+        }
+
         if (host == "rebind-metadata.medios.test") {
           return std::vector<string>{"169.254.169.254"};
         }
@@ -1770,6 +1818,34 @@ TEST_F(FetcherTest, CurlFetcherPinsResolvedDnsAndValidatesRedirects)
     AWAIT_FAILED(fetched);
     EXPECT_TRUE(strings::contains(fetched.failure(), "169.254.0.0/16"))
       << fetched.failure();
+  }
+
+  // 5. Multi-address DNS answer preserves failover across all validated IPs
+  //    without issuing a second DNS lookup.
+  {
+    Try<Option<string>> multiPin = medios::uri::resolveCurlPin(
+        "http://multi-failover.medios.test:" + stringify(port) + "/dnspin/direct");
+    ASSERT_SOME(multiPin);
+    ASSERT_SOME(multiPin.get());
+    EXPECT_EQ(
+        "multi-failover.medios.test:" + stringify(port) + ":::1,127.0.0.1",
+        multiPin->get());
+
+    // Reset lookup counter for `multi-failover.medios.test` before live fetch.
+    {
+      std::lock_guard<std::mutex> lock(countsMutex);
+      lookupCounts.erase("multi-failover.medios.test");
+    }
+
+    const string dir = path::join(os::getcwd(), "dns-multi-failover");
+    const URI uri = medios::uri::http(
+        "multi-failover.medios.test", "/dnspin/direct", port);
+    AWAIT_READY(plugin.get()->fetch(uri, dir));
+    EXPECT_SOME_EQ(
+        "pinned-direct-payload",
+        os::read(path::join(dir, "direct")));
+    std::lock_guard<std::mutex> lock(countsMutex);
+    EXPECT_EQ(1, lookupCounts["multi-failover.medios.test"]);
   }
 }
 

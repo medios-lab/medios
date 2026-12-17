@@ -30,6 +30,7 @@
 #include <medios/type_utils.hpp>
 
 #include <stout/gtest.hpp>
+#include <stout/gzip.hpp>
 #include <stout/json.hpp>
 #include <stout/jsonify.hpp>
 #include <stout/stringify.hpp>
@@ -246,6 +247,38 @@ TEST_F(TaskObserverRecordTest, EmptyOrWhitespaceJsonFailsWithoutPointerOverflow)
 {
   EXPECT_ERROR(JSON::parse(""));
   EXPECT_ERROR(JSON::parse("   \t\r\n  "));
+}
+
+
+TEST_F(
+    TaskObserverRecordTest,
+    ResponseDecoderHandlesGzipPayloadExceedingSignedCharMax)
+{
+  // Compress a >256-byte incompressible-entropy payload so the compressed body
+  // itself exceeds `std::numeric_limits<char>::max()` (127 bytes), which
+  // previously crashed `ResponseDecoder` via `CHECK_LE(length, char::max())`.
+  string payload;
+  for (int i = 0; i < 20; ++i) {
+    payload += id::UUID::random().toString();
+  }
+
+  Try<string> compressed = gzip::compress(payload);
+  ASSERT_SOME(compressed);
+  ASSERT_GT(compressed->size(), 128u);
+
+  const string wireResponse =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Encoding: gzip\r\n"
+    "Content-Length: " + stringify(compressed->size()) + "\r\n"
+    "\r\n" +
+    compressed.get();
+
+  Try<std::vector<process::http::Response>> decoded =
+    process::http::decodeResponses(wireResponse);
+  ASSERT_SOME(decoded);
+  ASSERT_EQ(1u, decoded->size());
+  EXPECT_EQ(200, decoded->front().code);
+  EXPECT_EQ(payload, decoded->front().body);
 }
 
 } // namespace tests {

@@ -733,15 +733,21 @@ Try<Option<string>> resolveCurlPin(const string& url)
   }
 
   const bool disallowPrivate = disallowPrivateIps();
+  vector<string> pinnedAddresses;
   for (const string& addr : resolved.get()) {
     Option<Error> err =
       validateResolvedIpString(addr, lookupHost, disallowPrivate);
     if (err.isSome()) {
       return Error(err->message);
     }
+    if (std::find(pinnedAddresses.begin(), pinnedAddresses.end(), addr) ==
+        pinnedAddresses.end()) {
+      pinnedAddresses.push_back(addr);
+    }
   }
 
-  return host + ":" + stringify(port) + ":" + resolved->front();
+  return host + ":" + stringify(port) + ":" +
+         strings::join(",", pinnedAddresses);
 #else
   return None();
 #endif // __WINDOWS__

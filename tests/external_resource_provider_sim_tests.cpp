@@ -2734,6 +2734,224 @@ TEST_F(
   EXPECT_NEAR(1.5, recoveredCpus, 1e-6);
 }
 
+
+// Verifies that `/api/v1/resource_provider` enforces:
+// 1. `MODIFY_RESOURCE_PROVIDER_CONFIG` authorization,
+// 2. Principal-bound ownership of `ResourceProviderID` across `SUBSCRIBE` and
+//    `UPDATE_STATE` (blocking cross-principal takeover while allowing the owner
+//    principal to update and reconnect), and
+// 3. Finite non-negative scalar validation on `UPDATE_STATE`.
+TEST_F(
+    ExternalResourceProviderSimTest,
+    EnforcesPrincipalOwnershipAuthorizationAndFiniteScalarsOnProviderApi)
+{
+  controller::Flags controllerFlags = CreateControllerFlags();
+
+  Credential ownerCred;
+  ownerCred.set_principal("rp-owner-principal");
+  ownerCred.set_secret("owner-secret");
+
+  Credential otherCred;
+  otherCred.set_principal("rp-other-principal");
+  otherCred.set_secret("other-secret");
+
+  Credential deniedCred;
+  deniedCred.set_principal("rp-denied-principal");
+  deniedCred.set_secret("denied-secret");
+
+  Credentials credentials;
+  credentials.add_credentials()->CopyFrom(ownerCred);
+  credentials.add_credentials()->CopyFrom(otherCred);
+  credentials.add_credentials()->CopyFrom(deniedCred);
+
+  const string credsPath = path::join(os::getcwd(), "rp-test-credentials");
+  ASSERT_SOME(os::write(credsPath, stringify(JSON::protobuf(credentials))));
+  ASSERT_SOME(os::chmod(credsPath, S_IRUSR | S_IWUSR));
+  controllerFlags.credentials = Path(credsPath);
+
+  ACLs acls;
+  acls.set_permissive(true);
+  {
+    ACL::ModifyResourceProviderConfig* denyAcl =
+      acls.add_modify_resource_provider_configs();
+    denyAcl->mutable_principals()->add_values(deniedCred.principal());
+    denyAcl->mutable_resource_providers()->set_type(ACL::Entity::NONE);
+  }
+  controllerFlags.acls = acls;
+
+  Try<Owned<cluster::Controller>> controller = StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  auto makeAuthHeaders = [](const Credential& cred,
+                            const Option<string>& streamId = None()) {
+    process::http::Headers headers = createBasicAuthHeaders(cred);
+    headers["Accept"] = APPLICATION_JSON;
+    if (streamId.isSome()) {
+      headers["Medios-Stream-Id"] = streamId.get();
+    }
+    return headers;
+  };
+
+  auto makeSubscribeBody = [](const string& poolName,
+                              const Option<string>& providerId = None()) {
+    mv1::resource_provider::Call call;
+    call.set_type(mv1::resource_provider::Call::SUBSCRIBE);
+    mv1::ResourceProviderInfo* info =
+      call.mutable_subscribe()->mutable_resource_provider_info();
+    info->set_type("org.apache.medios.rp.external");
+    info->set_name(poolName);
+    info->mutable_external()->set_lifecycle(
+        mv1::ResourceProviderInfo::ExternalInfo::REUSABLE);
+    if (providerId.isSome()) {
+      info->mutable_id()->set_value(providerId.get());
+    }
+    return stringify(JSON::protobuf(call));
+  };
+
+  auto makeUpdateStateBody = [](const string& providerId, double scalarVal) {
+    mv1::resource_provider::Call call;
+    call.set_type(mv1::resource_provider::Call::UPDATE_STATE);
+    call.mutable_resource_provider_id()->set_value(providerId);
+    mv1::resource_provider::Call::UpdateState* update =
+      call.mutable_update_state();
+    update->mutable_resource_version_uuid()->set_value(
+        id::UUID::random().toBytes());
+    mv1::Resource* res = update->add_resources();
+    res->set_name("llm_slots");
+    res->set_type(mv1::Value::SCALAR);
+    res->mutable_provider_id()->set_value(providerId);
+    res->mutable_scalar()->set_value(scalarVal);
+    return stringify(JSON::protobuf(call));
+  };
+
+  auto readFirstSubscribedId =
+    [](process::http::Pipe::Reader reader) -> Future<string> {
+    return reader.read().then([reader](const string& chunk) -> Future<string> {
+      const size_t nl = chunk.find('\n');
+      if (nl == string::npos) {
+        return process::Failure("Missing RecordIO length newline: " + chunk);
+      }
+      Try<size_t> len = numify<size_t>(chunk.substr(0, nl));
+      if (len.isError()) {
+        return process::Failure(len.error());
+      }
+      const string jsonPayload = chunk.substr(nl + 1, *len);
+      Try<JSON::Object> parsed = JSON::parse<JSON::Object>(jsonPayload);
+      if (parsed.isError()) {
+        return process::Failure(parsed.error());
+      }
+      Try<mv1::resource_provider::Event> ev =
+        ::protobuf::parse<mv1::resource_provider::Event>(*parsed);
+      if (ev.isError()) {
+        return process::Failure(ev.error());
+      }
+      return ev->subscribed().provider_id().value();
+    });
+  };
+
+  // 1. Unauthorized principal is rejected with 403 Forbidden by ACLs.
+  {
+    Future<process::http::Response> deniedResp = process::http::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(deniedCred),
+        makeSubscribeBody("denied-pool"),
+        APPLICATION_JSON);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        process::http::Forbidden().status, deniedResp);
+  }
+
+  // 2. Owner principal subscribes `owned-pool` and obtains `providerId`.
+  Future<process::http::Response> ownerSubResp =
+    process::http::streaming::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(ownerCred),
+        makeSubscribeBody("owned-pool"),
+        APPLICATION_JSON);
+  AWAIT_ASSERT_RESPONSE_STATUS_EQ(process::http::OK().status, ownerSubResp);
+  ASSERT_TRUE(ownerSubResp->headers.contains("Medios-Stream-Id"));
+  const string ownerStreamId = ownerSubResp->headers.at("Medios-Stream-Id");
+  ASSERT_SOME(ownerSubResp->reader);
+  process::http::Pipe::Reader ownerReader = ownerSubResp->reader.get();
+
+  Future<string> subscribedId = readFirstSubscribedId(ownerReader);
+  AWAIT_READY(subscribedId);
+  const string providerId = subscribedId.get();
+  ASSERT_FALSE(providerId.empty());
+
+  // 3. Different authenticated principal (`otherCred`) cannot take over
+  //    `providerId` via `SUBSCRIBE` or `UPDATE_STATE` (both return 403).
+  {
+    Future<process::http::Response> hijackSub = process::http::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(otherCred),
+        makeSubscribeBody("owned-pool", providerId),
+        APPLICATION_JSON);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        process::http::Forbidden().status, hijackSub);
+
+    Future<process::http::Response> hijackUpdate = process::http::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(otherCred, ownerStreamId),
+        makeUpdateStateBody(providerId, 4.0),
+        APPLICATION_JSON);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        process::http::Forbidden().status, hijackUpdate);
+  }
+
+  // 4. Owner principal's existing connection remains intact (`202 Accepted` on
+  //    valid capacity, `400 Bad Request` on out-of-range `1e20` capacity).
+  {
+    Future<process::http::Response> validUpdate = process::http::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(ownerCred, ownerStreamId),
+        makeUpdateStateBody(providerId, 4.0),
+        APPLICATION_JSON);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        process::http::Accepted().status, validUpdate);
+
+    Future<process::http::Response> hugeUpdate = process::http::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(ownerCred, ownerStreamId),
+        makeUpdateStateBody(providerId, 1e20),
+        APPLICATION_JSON);
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        process::http::BadRequest().status, hugeUpdate);
+  }
+
+  // 5. Owner principal can still reconnect with `providerId` and update state.
+  ownerReader.close();
+  Future<process::http::Response> ownerResubResp =
+    process::http::streaming::post(
+        controller.get()->pid,
+        "api/v1/resource_provider",
+        makeAuthHeaders(ownerCred),
+        makeSubscribeBody("owned-pool", providerId),
+        APPLICATION_JSON);
+  AWAIT_ASSERT_RESPONSE_STATUS_EQ(process::http::OK().status, ownerResubResp);
+  ASSERT_TRUE(ownerResubResp->headers.contains("Medios-Stream-Id"));
+  const string newStreamId = ownerResubResp->headers.at("Medios-Stream-Id");
+  ASSERT_SOME(ownerResubResp->reader);
+  process::http::Pipe::Reader newReader = ownerResubResp->reader.get();
+  AWAIT_READY(readFirstSubscribedId(newReader));
+
+  Future<process::http::Response> postResubUpdate = process::http::post(
+      controller.get()->pid,
+      "api/v1/resource_provider",
+      makeAuthHeaders(ownerCred, newStreamId),
+      makeUpdateStateBody(providerId, 8.0),
+      APPLICATION_JSON);
+  AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+      process::http::Accepted().status, postResubUpdate);
+
+  newReader.close();
+}
+
 } // namespace tests {
 } // namespace internal {
 } // namespace medios {
