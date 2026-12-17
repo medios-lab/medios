@@ -49,6 +49,8 @@
 #include "node/containerizer/fetcher.hpp"
 #include "node/flags.hpp"
 
+#include "uri/fetchers/docker.hpp"
+#include "uri/schemes/docker.hpp"
 #include "uri/utils.hpp"
 
 #include "tests/environment.hpp"
@@ -1453,6 +1455,143 @@ TEST_F(FetcherTest, LocalUriAllowlistAndPrefixConfinement)
     symlinkCmd.add_uris()->set_value(::uri::from_path(symlinkEscape));
     AWAIT_FAILED(fetcher.fetch(containerId3, symlinkCmd, os::getcwd(), None()));
   }
+}
+
+
+class MockDockerBlobRegistryProcess
+  : public Process<MockDockerBlobRegistryProcess>
+{
+public:
+  MockDockerBlobRegistryProcess(
+      const string& _validDigest,
+      const string& _validPayload,
+      const string& _corruptDigest,
+      const string& _authCorruptDigest)
+    : ProcessBase("v2"),
+      validDigest(_validDigest),
+      validPayload(_validPayload),
+      corruptDigest(_corruptDigest),
+      authCorruptDigest(_authCorruptDigest) {}
+
+protected:
+  void initialize() override
+  {
+    route(
+        "/library/alpine/blobs/" + validDigest,
+        None(),
+        [this](const http::Request&) -> Future<http::Response> {
+          return http::OK(validPayload);
+        });
+
+    route(
+        "/library/alpine/blobs/" + corruptDigest,
+        None(),
+        [](const http::Request&) -> Future<http::Response> {
+          return http::OK("tampered-layer-bytes");
+        });
+
+    route(
+        "/library/alpine/blobs/" + authCorruptDigest,
+        None(),
+        [this](const http::Request& request) -> Future<http::Response> {
+          const Option<string> auth = request.headers.get("Authorization");
+          if (auth.isNone() || auth.get() != "Bearer mock-registry-jwt") {
+            http::Unauthorized unauthorized({});
+            const string realm =
+              "http://127.0.0.1:" + stringify(self().address.port) + "/v2/token";
+            unauthorized.headers["WWW-Authenticate"] =
+              "Bearer realm=\"" + realm + "\","
+              "service=\"registry.test\","
+              "scope=\"repository:library/alpine:pull\"";
+            return unauthorized;
+          }
+          return http::OK("tampered-authenticated-layer-bytes");
+        });
+
+    route(
+        "/token",
+        None(),
+        [](const http::Request&) -> Future<http::Response> {
+          return http::OK("{\"token\":\"mock-registry-jwt\"}");
+        });
+  }
+
+private:
+  const string validDigest;
+  const string validPayload;
+  const string corruptDigest;
+  const string authCorruptDigest;
+};
+
+
+// Verifies that `DockerFetcherPlugin` checks SHA-256 digests on downloaded
+// blobs across both direct `200 OK` and `401 -> Bearer token` registry paths,
+// failing closed and removing the corrupt downloaded blob file on mismatch.
+TEST_F(FetcherTest, DockerFetcherVerifiesBlobDigestAndRemovesCorruptDownloads)
+{
+  const string payload = "verified-oci-layer-tar-bytes";
+  const string payloadFile = path::join(os::getcwd(), "seed-blob.bin");
+  ASSERT_SOME(os::write(payloadFile, payload));
+
+  Future<string> computedSha = command::sha256(Path(payloadFile));
+  AWAIT_READY(computedSha);
+  const string validDigest =
+    "sha256:" + strings::lower(strings::trim(computedSha.get()));
+  const string corruptDigest =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+  const string authCorruptDigest =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
+  MockDockerBlobRegistryProcess registry(
+      validDigest, payload, corruptDigest, authCorruptDigest);
+  const UPID registryPid = spawn(&registry);
+
+  medios::uri::DockerFetcherPlugin::Flags pluginFlags;
+  Try<Owned<medios::uri::Fetcher::Plugin>> plugin =
+    medios::uri::DockerFetcherPlugin::create(pluginFlags);
+  ASSERT_SOME(plugin);
+
+  const string fetchDir = path::join(os::getcwd(), "docker-blobs");
+  const int port = registryPid.address.port;
+
+  // 1. Direct 200 OK corrupt blob must fail and delete the downloaded file.
+  {
+    const URI badUri = medios::uri::docker::blob(
+        "library/alpine", corruptDigest, "127.0.0.1", "http", port);
+    Future<Nothing> fetched = plugin.get()->fetch(badUri, fetchDir);
+    AWAIT_FAILED(fetched);
+    EXPECT_TRUE(strings::contains(fetched.failure(), "SHA-256 digest mismatch"))
+      << fetched.failure();
+    EXPECT_FALSE(os::exists(
+        medios::uri::DockerFetcherPlugin::getBlobPath(fetchDir, corruptDigest)));
+  }
+
+  // 2. 401 -> Bearer token authenticated corrupt blob must also fail and delete.
+  {
+    const URI authBadUri = medios::uri::docker::blob(
+        "library/alpine", authCorruptDigest, "127.0.0.1", "http", port);
+    Future<Nothing> fetched = plugin.get()->fetch(authBadUri, fetchDir);
+    AWAIT_FAILED(fetched);
+    EXPECT_TRUE(strings::contains(fetched.failure(), "SHA-256 digest mismatch"))
+      << fetched.failure();
+    EXPECT_FALSE(os::exists(
+        medios::uri::DockerFetcherPlugin::getBlobPath(
+            fetchDir, authCorruptDigest)));
+  }
+
+  // 3. Matching SHA-256 blob succeeds and retains the verified file.
+  {
+    const URI goodUri = medios::uri::docker::blob(
+        "library/alpine", validDigest, "127.0.0.1", "http", port);
+    AWAIT_READY(plugin.get()->fetch(goodUri, fetchDir));
+    const string goodPath =
+      medios::uri::DockerFetcherPlugin::getBlobPath(fetchDir, validDigest);
+    EXPECT_TRUE(os::exists(goodPath));
+    EXPECT_SOME_EQ(payload, os::read(goodPath));
+  }
+
+  terminate(registryPid);
+  wait(registryPid);
 }
 
 } // namespace tests {

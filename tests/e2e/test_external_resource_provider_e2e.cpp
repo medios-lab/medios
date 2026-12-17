@@ -789,6 +789,37 @@ TEST_F(
   const int port = pickUnusedPort();
   ASSERT_GT(port, 0);
 
+  // Explicitly configured empty token flags (`--settle_token=`) must fail
+  // closed at startup rather than silently running unauthenticated.
+  {
+    int badLogFd = -1;
+    vector<string> badArgs = {
+      MEDIOS_EXTERNAL_PROVIDER_BINARY,
+      "--controller=127.0.0.1:" + std::to_string(controllerPort),
+      "--ip=127.0.0.1",
+      "--port=" + std::to_string(port),
+      "--work_dir=" + workDir.string(),
+      "--authenticate_state=false",
+      "--settle_token=",
+      "--pools=name=llm-credit-pool,resource=llm_credits,lifecycle=CONSUMABLE,"
+        "capacity=1000,epoch=epoch-1"
+    };
+    pid_t badPid =
+      spawnSubprocess(badArgs, &badLogFd, {"LIBPROCESS_IP=127.0.0.1"});
+    ASSERT_GT(badPid, 0);
+    string badLogs;
+    optional<int> badExitCode = waitForExit(
+        badPid, badLogFd, badLogs, steady_clock::now() + std::chrono::seconds(5));
+    ::close(badLogFd);
+    if (!badExitCode.has_value()) {
+      stopChild(badPid);
+    }
+    ASSERT_TRUE(badExitCode.has_value()) << badLogs;
+    EXPECT_NE(0, *badExitCode) << badLogs;
+    EXPECT_NE(string::npos, badLogs.find("--settle_token cannot be empty"))
+      << badLogs;
+  }
+
   vector<string> args = {
     MEDIOS_EXTERNAL_PROVIDER_BINARY,
     "--controller=127.0.0.1:" + std::to_string(controllerPort),

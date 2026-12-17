@@ -1046,7 +1046,15 @@ TEST_P(
   TaskInfo task = createTask(
       offers->front().node_id(), offers->front().resources(), "sleep 3");
 
-  // 1. Shell observer must be refused under --observer_allowed_prefix.
+  // Task-supplied `CommandInfo.environment` must not be able to clear or
+  // override the node's `--observer_allowed_prefix` policy.
+  Environment::Variable* overrideAttempt =
+    task.mutable_command()->mutable_environment()->add_variables();
+  overrideAttempt->set_name("MEDIOS_OBSERVER_ALLOWED_PREFIX");
+  overrideAttempt->set_type(Environment::Variable::VALUE);
+  overrideAttempt->set_value("");
+
+  // 1. Shell observer must still be refused under --observer_allowed_prefix.
   task.add_observers()->CopyFrom(declare("shellobs", "echo should-not-run"));
 
   // 2. Non-shell observer inside canonical prefix must run with secrets scrubbed.

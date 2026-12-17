@@ -1343,18 +1343,44 @@ int main(int argc, char** argv)
     process::spawn(actor.get());
   }
 
-  Option<string> adminToken = flags.admin_token.isSome()
-    ? flags.admin_token
-    : os::getenv("MEDIOS_ERP_ADMIN_TOKEN");
-  if (adminToken.isSome() && strings::trim(adminToken.get()).empty()) {
-    adminToken = None();
+  Option<string> adminToken;
+  if (flags.admin_token.isSome()) {
+    const string trimmed = strings::trim(flags.admin_token.get());
+    if (trimmed.empty()) {
+      cerr << "--admin_token cannot be empty or whitespace" << endl;
+      return EXIT_FAILURE;
+    }
+    adminToken = trimmed;
+  } else {
+    const Option<string> envAdminToken = os::getenv("MEDIOS_ERP_ADMIN_TOKEN");
+    if (envAdminToken.isSome()) {
+      const string trimmed = strings::trim(envAdminToken.get());
+      if (trimmed.empty()) {
+        cerr << "MEDIOS_ERP_ADMIN_TOKEN cannot be empty or whitespace" << endl;
+        return EXIT_FAILURE;
+      }
+      adminToken = trimmed;
+    }
   }
 
-  Option<string> settleToken = flags.settle_token.isSome()
-    ? flags.settle_token
-    : os::getenv("MEDIOS_ERP_SETTLE_TOKEN");
-  if (settleToken.isSome() && strings::trim(settleToken.get()).empty()) {
-    settleToken = None();
+  Option<string> settleToken;
+  if (flags.settle_token.isSome()) {
+    const string trimmed = strings::trim(flags.settle_token.get());
+    if (trimmed.empty()) {
+      cerr << "--settle_token cannot be empty or whitespace" << endl;
+      return EXIT_FAILURE;
+    }
+    settleToken = trimmed;
+  } else {
+    const Option<string> envSettleToken = os::getenv("MEDIOS_ERP_SETTLE_TOKEN");
+    if (envSettleToken.isSome()) {
+      const string trimmed = strings::trim(envSettleToken.get());
+      if (trimmed.empty()) {
+        cerr << "MEDIOS_ERP_SETTLE_TOKEN cannot be empty or whitespace" << endl;
+        return EXIT_FAILURE;
+      }
+      settleToken = trimmed;
+    }
   }
 
   if (flags.authenticate_state && adminToken.isNone()) {

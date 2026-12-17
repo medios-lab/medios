@@ -1143,13 +1143,22 @@ static Future<Nothing> verifyDownloadedBlobDigest(
     blobSum = blobUri.path().substr(lastSlash + 1);
   }
 
+  const string blobPath =
+    DockerFetcherPlugin::getBlobPath(directory, blobSum);
+
   if (!strings::startsWith(blobSum, "sha256:")) {
-    return Nothing();
+    os::rm(blobPath);
+    return Failure(
+        "Unsupported or missing SHA-256 digest for Docker blob '" +
+        blobSum + "'");
   }
 
   const string expectedHex = strings::lower(blobSum.substr(strlen("sha256:")));
-  const string blobPath =
-    DockerFetcherPlugin::getBlobPath(directory, blobSum);
+  if (expectedHex.size() != 64) {
+    os::rm(blobPath);
+    return Failure(
+        "Malformed SHA-256 digest length for Docker blob '" + blobSum + "'");
+  }
 
   return internal::command::sha256(Path(blobPath))
     .then([blobSum, expectedHex, blobPath](
