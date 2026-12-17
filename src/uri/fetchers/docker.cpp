@@ -813,7 +813,7 @@ Future<Nothing> DockerFetcherPluginProcess::fetch(
     return Failure("Registry host (uri.host) is not specified");
   }
 
-  Option<Error> targetError = uri::validateNetworkTarget(uri);
+  Option<Error> targetError = uri::validateNetworkTarget(uri, false);
   if (targetError.isSome()) {
     return Failure(targetError->message);
   }

@@ -96,9 +96,12 @@ Future<Nothing> fetchWithRedirects(
     const string& currentUrl,
     const string& output,
     const Option<Duration>& stallTimeout,
-    int redirectsRemaining)
+    int redirectsRemaining,
+    const Option<Option<string>>& preResolvedPin = None())
 {
-  Try<Option<string>> curlPin = uri::resolveCurlPin(currentUrl);
+  Try<Option<string>> curlPin = preResolvedPin.isSome()
+    ? Try<Option<string>>(preResolvedPin.get())
+    : uri::resolveCurlPin(currentUrl);
   if (curlPin.isError()) {
     return Failure(curlPin.error());
   }
@@ -237,9 +240,15 @@ Future<Nothing> CurlFetcherPlugin::fetch(
     return Failure("URI path is not specified");
   }
 
-  Option<Error> targetError = uri::validateNetworkTarget(uri);
+  Option<Error> targetError = uri::validateNetworkTarget(uri, false);
   if (targetError.isSome()) {
     return Failure(targetError->message);
+  }
+
+  const string initialUrl = strings::trim(stringify(uri));
+  Try<Option<string>> initialPin = uri::resolveCurlPin(initialUrl);
+  if (initialPin.isError()) {
+    return Failure(initialPin.error());
   }
 
   Try<Nothing> mkdir = os::mkdir(directory);
@@ -258,10 +267,11 @@ Future<Nothing> CurlFetcherPlugin::fetch(
 
   return fetchWithRedirects(
       uri,
-      strings::trim(stringify(uri)),
+      initialUrl,
       output,
       flags.curl_stall_timeout,
-      kMaxRedirects);
+      kMaxRedirects,
+      initialPin.get());
 }
 
 } // namespace uri {

@@ -26,6 +26,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -124,6 +125,73 @@ URI redact(const URI& uri)
 
 
 namespace {
+
+std::mutex& hostResolverMutex()
+{
+  static std::mutex* mutex = new std::mutex();
+  return *mutex;
+}
+
+
+Option<HostResolver>& testHostResolver()
+{
+  static Option<HostResolver>* resolver = new Option<HostResolver>(None());
+  return *resolver;
+}
+
+
+Try<vector<string>> resolveHostAddresses(const string& lookupHost)
+{
+  Option<HostResolver> customResolver;
+  {
+    std::lock_guard<std::mutex> lock(hostResolverMutex());
+    customResolver = testHostResolver();
+  }
+  if (customResolver.isSome()) {
+    return (*customResolver)(lookupHost);
+  }
+
+#ifndef __WINDOWS__
+  struct addrinfo hints;
+  ::memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo* res = nullptr;
+  const int gaiErr = ::getaddrinfo(lookupHost.c_str(), nullptr, &hints, &res);
+  if (gaiErr != 0 || res == nullptr) {
+    return Error(
+        "Failed to resolve network target hostname '" + lookupHost + "': " +
+        (gaiErr != 0 ? ::gai_strerror(gaiErr) : "no addresses returned"));
+  }
+
+  vector<string> addresses;
+  for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+    if (p->ai_family == AF_INET && p->ai_addr != nullptr) {
+      const struct sockaddr_in* sin =
+        reinterpret_cast<const struct sockaddr_in*>(p->ai_addr);
+      char buf[INET_ADDRSTRLEN];
+      if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) != nullptr) {
+        addresses.emplace_back(buf);
+      }
+    } else if (p->ai_family == AF_INET6 && p->ai_addr != nullptr) {
+      const struct sockaddr_in6* sin6 =
+        reinterpret_cast<const struct sockaddr_in6*>(p->ai_addr);
+      char buf[INET6_ADDRSTRLEN];
+      if (::inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)) !=
+          nullptr) {
+        addresses.emplace_back(buf);
+      }
+    }
+  }
+
+  ::freeaddrinfo(res);
+  return addresses;
+#else
+  return vector<string>();
+#endif // __WINDOWS__
+}
+
 
 bool disallowPrivateIps()
 {
@@ -356,7 +424,28 @@ Try<string> percentDecodeHost(const string& input)
 }
 
 
-Option<Error> validateHostTarget(const string& rawHost)
+Option<Error> validateResolvedIpString(
+    const string& ipStr,
+    const string& rawHost,
+    bool disallowPrivate)
+{
+  const Option<uint32_t> ipv4 = tryParseIPv4HostOrder(ipStr);
+  if (ipv4.isSome()) {
+    return validateIPv4HostOrder(*ipv4, rawHost, disallowPrivate);
+  }
+
+#ifndef __WINDOWS__
+  struct in6_addr addr6;
+  if (::inet_pton(AF_INET6, ipStr.c_str(), &addr6) == 1) {
+    return validateIPv6Bytes(addr6.s6_addr, rawHost, disallowPrivate);
+  }
+#endif // __WINDOWS__
+
+  return Error("Resolved invalid IP address '" + ipStr + "' for '" + rawHost + "'");
+}
+
+
+Option<Error> validateHostTarget(const string& rawHost, bool resolveDns = true)
 {
   string host = strings::trim(rawHost);
   if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
@@ -443,69 +532,29 @@ Option<Error> validateHostTarget(const string& rawHost)
     return validateIPv6Bytes(addr6.s6_addr, rawHost, disallowPrivate);
   }
 
-  // If `host` is a DNS name, resolve it via `getaddrinfo` and verify every
-  // returned A/AAAA record against the forbidden metadata/link-local (and
-  // optional private IP) ranges so wildcard DNS services (e.g.
-  // `169.254.169.254.nip.io`) cannot bypass literal checks (#386).
-  struct addrinfo hints;
-  ::memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  struct addrinfo* res = nullptr;
-  if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 &&
-      res != nullptr) {
-    for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-      if (p->ai_family == AF_INET && p->ai_addr != nullptr) {
-        const struct sockaddr_in* sin =
-          reinterpret_cast<const struct sockaddr_in*>(p->ai_addr);
-        Option<Error> err = validateIPv4HostOrder(
-            ntohl(sin->sin_addr.s_addr), rawHost, disallowPrivate);
+  if (resolveDns) {
+    // If `host` is a DNS name, resolve it and verify every returned A/AAAA
+    // record against the forbidden metadata/link-local (and optional private
+    // IP) ranges so wildcard DNS services (e.g. `169.254.169.254.nip.io`)
+    // cannot bypass literal checks (#386).
+    Try<vector<string>> resolved = resolveHostAddresses(host);
+    if (resolved.isSome()) {
+      for (const string& addr : resolved.get()) {
+        Option<Error> err =
+          validateResolvedIpString(addr, rawHost, disallowPrivate);
         if (err.isSome()) {
-          ::freeaddrinfo(res);
-          return err;
-        }
-      } else if (p->ai_family == AF_INET6 && p->ai_addr != nullptr) {
-        const struct sockaddr_in6* sin6 =
-          reinterpret_cast<const struct sockaddr_in6*>(p->ai_addr);
-        Option<Error> err = validateIPv6Bytes(
-            sin6->sin6_addr.s6_addr, rawHost, disallowPrivate);
-        if (err.isSome()) {
-          ::freeaddrinfo(res);
           return err;
         }
       }
     }
-    ::freeaddrinfo(res);
   }
 #endif // __WINDOWS__
 
   return None();
 }
 
-} // namespace {
 
-
-Option<Error> validateNetworkTarget(const URI& uri)
-{
-  const string scheme = strings::lower(strings::trim(uri.scheme()));
-  if (scheme != "http" &&
-      scheme != "https" &&
-      scheme != "docker" &&
-      scheme != "docker-manifest" &&
-      scheme != "docker-blob") {
-    return Error("Unsupported network URI scheme '" + uri.scheme() + "' (#386)");
-  }
-
-  if (!uri.has_host() || strings::trim(uri.host()).empty()) {
-    return Error("Network URI is missing a host");
-  }
-
-  return validateHostTarget(uri.host());
-}
-
-
-Option<Error> validateUrlTarget(const string& url)
+Option<Error> validateUrlTargetImpl(const string& url, bool resolveDns)
 {
   const string trimmed = strings::trim(url);
   const size_t schemeEnd = trimmed.find("://");
@@ -560,13 +609,50 @@ Option<Error> validateUrlTarget(const string& url)
     }
   }
 
-  return validateHostTarget(host);
+  return validateHostTarget(host, resolveDns);
+}
+
+} // namespace {
+
+
+void setHostResolverForTesting(const Option<HostResolver>& resolver)
+{
+  std::lock_guard<std::mutex> lock(hostResolverMutex());
+  testHostResolver() = resolver;
+}
+
+
+Option<Error> validateNetworkTarget(const URI& uri, bool resolveDns)
+{
+  const string scheme = strings::lower(strings::trim(uri.scheme()));
+  if (scheme != "http" &&
+      scheme != "https" &&
+      scheme != "docker" &&
+      scheme != "docker-manifest" &&
+      scheme != "docker-blob") {
+    return Error("Unsupported network URI scheme '" + uri.scheme() + "' (#386)");
+  }
+
+  if (!uri.has_host() || strings::trim(uri.host()).empty()) {
+    return Error("Network URI is missing a host");
+  }
+
+  return validateHostTarget(uri.host(), resolveDns);
+}
+
+
+Option<Error> validateUrlTarget(const string& url)
+{
+  return validateUrlTargetImpl(url, true);
 }
 
 
 Try<Option<string>> resolveCurlPin(const string& url)
 {
-  Option<Error> targetError = validateUrlTarget(url);
+  // Validate URL syntax, forbidden hostname suffixes, and IP literals without
+  // issuing a redundant pre-lookup so DNS resolution happens at most once per
+  // hop below.
+  Option<Error> targetError = validateUrlTargetImpl(url, false);
   if (targetError.isSome()) {
     return Error(targetError->message);
   }
@@ -635,66 +721,27 @@ Try<Option<string>> resolveCurlPin(const string& url)
     return None();
   }
 
-  struct addrinfo hints;
-  ::memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  struct addrinfo* res = nullptr;
-  const int gaiErr = ::getaddrinfo(lookupHost.c_str(), nullptr, &hints, &res);
-  if (gaiErr != 0 || res == nullptr) {
-    return Error(
-        "Failed to resolve network target hostname '" + lookupHost + "': " +
-        (gaiErr != 0 ? ::gai_strerror(gaiErr) : "no addresses returned"));
+  Try<vector<string>> resolved = resolveHostAddresses(lookupHost);
+  if (resolved.isError()) {
+    return Error(resolved.error());
   }
 
-  const bool disallowPrivate = disallowPrivateIps();
-  Option<string> firstPinnedIp;
-
-  for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
-    if (p->ai_family == AF_INET && p->ai_addr != nullptr) {
-      const struct sockaddr_in* sin =
-        reinterpret_cast<const struct sockaddr_in*>(p->ai_addr);
-      Option<Error> err = validateIPv4HostOrder(
-          ntohl(sin->sin_addr.s_addr), lookupHost, disallowPrivate);
-      if (err.isSome()) {
-        ::freeaddrinfo(res);
-        return Error(err->message);
-      }
-      if (firstPinnedIp.isNone()) {
-        char buf[INET_ADDRSTRLEN];
-        if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) != nullptr) {
-          firstPinnedIp = string(buf);
-        }
-      }
-    } else if (p->ai_family == AF_INET6 && p->ai_addr != nullptr) {
-      const struct sockaddr_in6* sin6 =
-        reinterpret_cast<const struct sockaddr_in6*>(p->ai_addr);
-      Option<Error> err = validateIPv6Bytes(
-          sin6->sin6_addr.s6_addr, lookupHost, disallowPrivate);
-      if (err.isSome()) {
-        ::freeaddrinfo(res);
-        return Error(err->message);
-      }
-      if (firstPinnedIp.isNone()) {
-        char buf[INET6_ADDRSTRLEN];
-        if (::inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)) !=
-            nullptr) {
-          firstPinnedIp = string(buf);
-        }
-      }
-    }
-  }
-
-  ::freeaddrinfo(res);
-
-  if (firstPinnedIp.isNone()) {
+  if (resolved->empty()) {
     return Error(
         "No valid IPv4/IPv6 addresses resolved for hostname '" + lookupHost +
         "'");
   }
 
-  return host + ":" + stringify(port) + ":" + firstPinnedIp.get();
+  const bool disallowPrivate = disallowPrivateIps();
+  for (const string& addr : resolved.get()) {
+    Option<Error> err =
+      validateResolvedIpString(addr, lookupHost, disallowPrivate);
+    if (err.isSome()) {
+      return Error(err->message);
+    }
+  }
+
+  return host + ":" + stringify(port) + ":" + resolved->front();
 #else
   return None();
 #endif // __WINDOWS__
