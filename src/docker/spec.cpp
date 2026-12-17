@@ -227,9 +227,46 @@ string parseAuthUrl(const string& _url)
 
 namespace v1 {
 
+static bool isValidLayerId(const string& id)
+{
+  if (id.empty()) {
+    return false;
+  }
+
+  for (char c : id) {
+    if (!isxdigit(static_cast<unsigned char>(c))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+
 Option<Error> validate(const ImageManifest& manifest)
 {
-  // TODO(gilbert): Add validations.
+  if (!manifest.has_id() || !isValidLayerId(manifest.id())) {
+    return Error(
+        "Invalid or missing 'id' in Docker v1 image manifest: '" +
+        manifest.id() + "' (expected hexadecimal layer identifier)");
+  }
+
+  if (manifest.has_parent() &&
+      !manifest.parent().empty() &&
+      !isValidLayerId(manifest.parent())) {
+    return Error(
+        "Invalid 'parent' in Docker v1 image manifest: '" +
+        manifest.parent() + "' (expected hexadecimal layer identifier)");
+  }
+
+  if (manifest.has_container() &&
+      !manifest.container().empty() &&
+      !isValidLayerId(manifest.container())) {
+    return Error(
+        "Invalid 'container' in Docker v1 image manifest: '" +
+        manifest.container() + "' (expected hexadecimal container identifier)");
+  }
+
   return None();
 }
 

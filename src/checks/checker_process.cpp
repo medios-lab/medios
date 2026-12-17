@@ -425,45 +425,61 @@ Future<int> CheckerProcess::commandCheck(
 {
   const CommandInfo& command = cmd.info;
 
-  map<string, string> environment = os::environment();
-
-  foreach (const Environment::Variable& variable,
-           command.environment().variables()) {
-    environment[variable.name()] = variable.value();
-  }
-
   // Launch the subprocess.
   Try<Subprocess> s = Error("Not launched");
 
-  if (command.shell()) {
-    // Use the shell variant.
-    VLOG(1) << "Launching " << name << " '" << command.value() << "'"
-            << " for task '" << taskId << "'";
-
-    s = process::subprocess(
-        command.value(),
-        Subprocess::PATH(os::DEV_NULL),
-        Subprocess::FD(STDERR_FILENO),
-        Subprocess::FD(STDERR_FILENO),
-        environment,
-        getCustomCloneFunc(plain));
+  if (plain.commandLauncher.isSome()) {
+    s = plain.commandLauncher.get()(command);
   } else {
-    // Use the exec variant.
-    vector<string> argv(
-        std::begin(command.arguments()), std::end(command.arguments()));
+    map<string, string> environment;
+    foreachpair (const string& key, const string& val, os::environment()) {
+      if (key == "LIBPROCESS_SSL_KEY_FILE" ||
+          key == "LIBPROCESS_SSL_KEY_PASSWORD" ||
+          key == "SSL_KEY_FILE" ||
+          key == "SSL_KEY_PASSWORD" ||
+          key == "MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN") {
+        continue;
+      }
+      environment[key] = val;
+    }
 
-    VLOG(1) << "Launching " << name << " [" << command.value() << ", "
-            << strings::join(", ", argv) << "] for task '" << taskId << "'";
+    foreach (const Environment::Variable& variable,
+             command.environment().variables()) {
+      if (variable.type() != Environment::Variable::SECRET) {
+        environment[variable.name()] = variable.value();
+      }
+    }
 
-    s = process::subprocess(
-        command.value(),
-        argv,
-        Subprocess::PATH(os::DEV_NULL),
-        Subprocess::FD(STDERR_FILENO),
-        Subprocess::FD(STDERR_FILENO),
-        nullptr,
-        environment,
-        getCustomCloneFunc(plain));
+    if (command.shell()) {
+      // Use the shell variant.
+      VLOG(1) << "Launching " << name << " '" << command.value() << "'"
+              << " for task '" << taskId << "'";
+
+      s = process::subprocess(
+          command.value(),
+          Subprocess::PATH(os::DEV_NULL),
+          Subprocess::FD(STDERR_FILENO),
+          Subprocess::FD(STDERR_FILENO),
+          environment,
+          getCustomCloneFunc(plain));
+    } else {
+      // Use the exec variant.
+      vector<string> argv(
+          std::begin(command.arguments()), std::end(command.arguments()));
+
+      VLOG(1) << "Launching " << name << " [" << command.value() << ", "
+              << strings::join(", ", argv) << "] for task '" << taskId << "'";
+
+      s = process::subprocess(
+          command.value(),
+          argv,
+          Subprocess::PATH(os::DEV_NULL),
+          Subprocess::FD(STDERR_FILENO),
+          Subprocess::FD(STDERR_FILENO),
+          nullptr,
+          environment,
+          getCustomCloneFunc(plain));
+    }
   }
 
   if (s.isError()) {
@@ -913,6 +929,8 @@ static vector<string> httpCheckCommand(
     "-s",                 // Don't show progress meter or error messages.
     "-S",                 // Makes curl show an error message if it fails.
     "-L",                 // Follows HTTP 3xx redirects.
+    "--proto", "=http,https",
+    "--proto-redir", "=http,https",
     "-k",                 // Ignores SSL validation when scheme is https.
     "-w", "%{http_code}", // Displays HTTP response code on stdout.
     "-o", os::DEV_NULL,   // Ignores output.

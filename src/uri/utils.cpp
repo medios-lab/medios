@@ -564,6 +564,143 @@ Option<Error> validateUrlTarget(const string& url)
 }
 
 
+Try<Option<string>> resolveCurlPin(const string& url)
+{
+  Option<Error> targetError = validateUrlTarget(url);
+  if (targetError.isSome()) {
+    return Error(targetError->message);
+  }
+
+  const string trimmed = strings::trim(url);
+  const size_t schemeEnd = trimmed.find("://");
+  if (schemeEnd == string::npos) {
+    return Error("Invalid network URL: missing scheme separator '://'");
+  }
+
+  const string scheme = strings::lower(trimmed.substr(0, schemeEnd));
+  int port = (scheme == "https") ? 443 : 80;
+
+  const size_t authorityStart = schemeEnd + 3;
+  const size_t authorityEnd = trimmed.find_first_of("/?#", authorityStart);
+  string authority = authorityEnd == string::npos
+    ? trimmed.substr(authorityStart)
+    : trimmed.substr(authorityStart, authorityEnd - authorityStart);
+
+  const size_t atPos = authority.rfind('@');
+  if (atPos != string::npos) {
+    authority = authority.substr(atPos + 1);
+  }
+
+  if (authority.front() == '[') {
+    // Bracketed IPv6 literal: already validated and involves no DNS lookup.
+    return None();
+  }
+
+  string host = authority;
+  const size_t colonPos = authority.find(':');
+  if (colonPos != string::npos) {
+    host = authority.substr(0, colonPos);
+    const string portStr = authority.substr(colonPos + 1);
+    if (!portStr.empty()) {
+      Try<int> parsedPort = numify<int>(portStr);
+      if (parsedPort.isError() || *parsedPort <= 0 || *parsedPort > 65535) {
+        return Error("Invalid port '" + portStr + "' in network URL");
+      }
+      port = *parsedPort;
+    }
+  }
+
+  if (host.find('%') != string::npos) {
+    Try<string> decoded = percentDecodeHost(host);
+    if (decoded.isError()) {
+      return Error(decoded.error());
+    }
+    host = *decoded;
+  }
+
+  host = strings::lower(strings::trim(host));
+  string lookupHost = host;
+  while (!lookupHost.empty() && lookupHost.back() == '.') {
+    lookupHost.pop_back();
+  }
+
+  if (tryParseIPv4HostOrder(lookupHost).isSome()) {
+    // IPv4 literal: already validated and involves no DNS lookup.
+    return None();
+  }
+
+#ifndef __WINDOWS__
+  struct in6_addr addr6;
+  if (::inet_pton(AF_INET6, lookupHost.c_str(), &addr6) == 1) {
+    return None();
+  }
+
+  struct addrinfo hints;
+  ::memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo* res = nullptr;
+  const int gaiErr = ::getaddrinfo(lookupHost.c_str(), nullptr, &hints, &res);
+  if (gaiErr != 0 || res == nullptr) {
+    return Error(
+        "Failed to resolve network target hostname '" + lookupHost + "': " +
+        (gaiErr != 0 ? ::gai_strerror(gaiErr) : "no addresses returned"));
+  }
+
+  const bool disallowPrivate = disallowPrivateIps();
+  Option<string> firstPinnedIp;
+
+  for (struct addrinfo* p = res; p != nullptr; p = p->ai_next) {
+    if (p->ai_family == AF_INET && p->ai_addr != nullptr) {
+      const struct sockaddr_in* sin =
+        reinterpret_cast<const struct sockaddr_in*>(p->ai_addr);
+      Option<Error> err = validateIPv4HostOrder(
+          ntohl(sin->sin_addr.s_addr), lookupHost, disallowPrivate);
+      if (err.isSome()) {
+        ::freeaddrinfo(res);
+        return Error(err->message);
+      }
+      if (firstPinnedIp.isNone()) {
+        char buf[INET_ADDRSTRLEN];
+        if (::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)) != nullptr) {
+          firstPinnedIp = string(buf);
+        }
+      }
+    } else if (p->ai_family == AF_INET6 && p->ai_addr != nullptr) {
+      const struct sockaddr_in6* sin6 =
+        reinterpret_cast<const struct sockaddr_in6*>(p->ai_addr);
+      Option<Error> err = validateIPv6Bytes(
+          sin6->sin6_addr.s6_addr, lookupHost, disallowPrivate);
+      if (err.isSome()) {
+        ::freeaddrinfo(res);
+        return Error(err->message);
+      }
+      if (firstPinnedIp.isNone()) {
+        char buf[INET6_ADDRSTRLEN];
+        if (::inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)) !=
+            nullptr) {
+          firstPinnedIp = string(buf);
+        }
+      }
+    }
+  }
+
+  ::freeaddrinfo(res);
+
+  if (firstPinnedIp.isNone()) {
+    return Error(
+        "No valid IPv4/IPv6 addresses resolved for hostname '" + lookupHost +
+        "'");
+  }
+
+  return host + ":" + stringify(port) + ":" + firstPinnedIp.get();
+#else
+  return None();
+#endif // __WINDOWS__
+}
+
+
 Option<Error> validateLocalSourcePath(
     const string& sourcePath,
     bool allowLocalUris,

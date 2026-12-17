@@ -218,13 +218,13 @@ protected:
     }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
     int port = 0;
     if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
       socklen_t len = sizeof(addr);
       if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-        port = ::ntohs(addr.sin_port);
+        port = ntohs(addr.sin_port);
       }
     }
     ::close(fd);
@@ -484,12 +484,12 @@ TEST_F(
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = 0;
   ASSERT_EQ(0, ::bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
   socklen_t len = sizeof(addr);
   ASSERT_EQ(0, ::getsockname(listenFd, reinterpret_cast<sockaddr*>(&addr), &len));
-  const int mockPort = ::ntohs(addr.sin_port);
+  const int mockPort = ntohs(addr.sin_port);
   ASSERT_EQ(0, ::listen(listenFd, 16));
 
   auto sendRecord = [](int fd, const string& jsonBody) {
@@ -751,6 +751,169 @@ TEST_F(
   EXPECT_GE(ackCountTask2, 1) << executeOutput;
   EXPECT_FALSE(prematureTeardown) << executeOutput;
   EXPECT_TRUE(sawFinalTeardown) << executeOutput;
+}
+
+
+// Issue #536 (CRIT-06): `/provider/state` must not expose raw `claim_id`
+// capability tokens, and `--admin_token` / `--settle_token` /
+// `--authenticate_state=true` must gate `/provider/state`, `/provider/refill`,
+// `/provider/rollover`, and `/provider/settle`.
+TEST_F(
+    ExternalResourceProviderE2ETest,
+    ProviderRedactsClaimsAndEnforcesInboundTokens)
+{
+  const int controllerPort = startController({"LIBPROCESS_IP=127.0.0.1"});
+  ASSERT_GT(controllerPort, 0) << controllerLogs;
+
+  const std::filesystem::path workDir = testRoot() / "token-auth-provider-work";
+  std::filesystem::create_directories(workDir);
+  const std::filesystem::path ckptPath = workDir / "llm-credit-pool.json";
+
+  {
+    FILE* f = ::fopen(ckptPath.c_str(), "w");
+    ASSERT_NE(nullptr, f);
+    const char* seeded =
+      "{"
+      "\"provider_id\":\"seeded-rp-auth\","
+      "\"name\":\"llm-credit-pool\","
+      "\"resource\":\"llm_credits\","
+      "\"gross_capacity\":1000,"
+      "\"accounting_epoch\":\"epoch-1\","
+      "\"claims\":[{\"claim_id\":\"1:f:1:t:secret-claim-token-xyz\","
+      "\"epoch\":\"epoch-1\",\"reserved\":100,\"settled\":false,\"spent\":0}]"
+      "}";
+    ::fwrite(seeded, 1, ::strlen(seeded), f);
+    ::fclose(f);
+  }
+
+  const int port = pickUnusedPort();
+  ASSERT_GT(port, 0);
+
+  vector<string> args = {
+    MEDIOS_EXTERNAL_PROVIDER_BINARY,
+    "--controller=127.0.0.1:" + std::to_string(controllerPort),
+    "--ip=127.0.0.1",
+    "--port=" + std::to_string(port),
+    "--work_dir=" + workDir.string(),
+    "--admin_token=adm-secret-123",
+    "--settle_token=stl-secret-456",
+    "--authenticate_state=true",
+    "--pools=name=llm-credit-pool,resource=llm_credits,lifecycle=CONSUMABLE,"
+      "capacity=1000,epoch=epoch-1"
+  };
+
+  providerPid =
+    spawnSubprocess(args, &providerLogFd, {"LIBPROCESS_IP=127.0.0.1"});
+  ASSERT_GT(providerPid, 0);
+
+  auto curlCode = [port](
+                      const string& method,
+                      const string& path,
+                      const string& header,
+                      const string& body,
+                      string* outBody = nullptr) -> int {
+    string cmd =
+      "curl -sS --max-time 5 -X " + method +
+      " -w '\\n%{http_code}' http://127.0.0.1:" + std::to_string(port) + path;
+    if (!header.empty()) {
+      cmd += " -H '" + header + "'";
+    }
+    if (!body.empty()) {
+      cmd += " -H 'Content-Type: application/json' -d '" + body + "'";
+    }
+    FILE* pipe = ::popen(cmd.c_str(), "r");
+    if (pipe == nullptr) {
+      return 0;
+    }
+    string out;
+    char buf[1024];
+    while (::fgets(buf, sizeof(buf), pipe) != nullptr) {
+      out += buf;
+    }
+    ::pclose(pipe);
+    const size_t nl = out.rfind('\n');
+    if (nl == string::npos) {
+      return 0;
+    }
+    if (outBody != nullptr) {
+      *outBody = out.substr(0, nl);
+    }
+    return std::atoi(out.substr(nl + 1).c_str());
+  };
+
+  const steady_clock::time_point deadline =
+    steady_clock::now() + std::chrono::seconds(15);
+  string authedState;
+  while (steady_clock::now() < deadline) {
+    providerLogs += readAvailable(providerLogFd);
+    if (curlCode(
+            "GET",
+            "/provider/state",
+            "Authorization: Bearer adm-secret-123",
+            "",
+            &authedState) == 200 &&
+        authedState.find("\"subscribed\":true") != string::npos) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+
+  ASSERT_NE(string::npos, authedState.find("\"subscribed\":true"))
+    << authedState << "\n" << providerLogs;
+  // Raw `claim_id` capability token must never appear in `/provider/state`.
+  EXPECT_EQ(string::npos, authedState.find("secret-claim-token-xyz"))
+    << authedState;
+  EXPECT_NE(string::npos, authedState.find("\"active_claims_count\":1"))
+    << authedState;
+
+  // Unauthenticated state, refill, rollover, and settle requests must return 401.
+  EXPECT_EQ(401, curlCode("GET", "/provider/state", "", ""));
+  EXPECT_EQ(
+      401,
+      curlCode(
+          "POST",
+          "/provider/refill",
+          "",
+          "{\"pool\":\"llm-credit-pool\",\"capacity\":500}"));
+  EXPECT_EQ(
+      401,
+      curlCode(
+          "POST",
+          "/provider/rollover",
+          "Authorization: Bearer wrong-token",
+          "{\"pool\":\"llm-credit-pool\",\"epoch\":\"epoch-2\",\"capacity\":500}"));
+  EXPECT_EQ(
+      401,
+      curlCode(
+          "POST",
+          "/provider/settle",
+          "",
+          "{\"pool\":\"llm-credit-pool\","
+          "\"claim_id\":\"1:f:1:t:secret-claim-token-xyz\",\"spent\":40}"));
+
+  // Authenticated settle and refill succeed; out-of-range refill (> 9e15) returns 400.
+  EXPECT_EQ(
+      200,
+      curlCode(
+          "POST",
+          "/provider/settle",
+          "Authorization: Bearer stl-secret-456",
+          "{\"pool\":\"llm-credit-pool\","
+          "\"claim_id\":\"1:f:1:t:secret-claim-token-xyz\",\"spent\":40}"));
+  EXPECT_EQ(
+      400,
+      curlCode(
+          "POST",
+          "/provider/refill",
+          "Authorization: Bearer adm-secret-123",
+          "{\"pool\":\"llm-credit-pool\",\"capacity\":1e20}"));
+  EXPECT_EQ(
+      200,
+      curlCode(
+          "POST",
+          "/provider/refill",
+          "Authorization: Bearer adm-secret-123",
+          "{\"pool\":\"llm-credit-pool\",\"capacity\":1200}"));
 }
 
 } // namespace

@@ -16,7 +16,7 @@ Nothing an observer prints changes the task's progress value, resets its stall c
 
 ## An observer lives and dies with the task
 
-The executor signals observers when it signals the task, SIGTERM and then SIGKILL on the task's own grace timer, across each observer's whole process group. An observer that exits on its own is not restarted; its exit appears once as `<name>: exited <status>`. An observer that fails to start appears once as `<name>: did not start: <reason>`, and the task runs regardless. Observers run inside the task's container or cgroup and count against the task's allocation.
+The executor signals observers when it signals the task, SIGTERM and then SIGKILL on the task's own grace timer, across each observer's whole process group. An observer that exits on its own is not restarted; its exit appears once as `<name>: exited <status>`. An observer that fails to start appears once as `<name>: did not start: <reason>`, and the task runs regardless. Observers run on the node's host root filesystem (outside any OCI/Docker container `rootfs`, and under `docker_shell` as a host child of `medios-docker-executor`) with executor TLS private key and JWT token variables scrubbed. On hardened nodes where frameworks are untrusted, set `--observer_allowed_prefix=/opt/medios/observers/bin` on `medios-node` to forbid shell observers and confine observer executables to that canonical host directory.
 
 ## Example
 

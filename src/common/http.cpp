@@ -666,7 +666,17 @@ void json(JSON::ObjectWriter* writer, const CommandInfo& command)
   writer->field("argv", command.arguments());
 
   if (command.has_environment()) {
-    writer->field("environment", JSON::Protobuf(command.environment()));
+    Environment redacted = command.environment();
+    for (int i = 0; i < redacted.variables_size(); ++i) {
+      Environment::Variable* var = redacted.mutable_variables(i);
+      if (var->type() == Environment::Variable::SECRET &&
+          var->has_secret() &&
+          var->secret().type() == Secret::VALUE &&
+          var->secret().has_value()) {
+        var->mutable_secret()->mutable_value()->set_data("<REDACTED>");
+      }
+    }
+    writer->field("environment", JSON::Protobuf(redacted));
   }
 
 }

@@ -23,8 +23,10 @@ It needs OpenSSL headers and libraries on the build host, found with CMake's
 `/opt/homebrew/opt/openssl@3`). Configure fails rather than producing a
 build without TLS.
 
-A build with the option off has no OpenSSL dependency and ignores every
-`LIBPROCESS_SSL_*` variable.
+A build with the option off has no OpenSSL dependency and refuses to start if
+`LIBPROCESS_SSL_ENABLED` (or `SSL_ENABLED`) is set to a non-false value, so a
+plaintext build never silently ignores TLS configuration. Official
+`linux/amd64` release artifacts build with `-DMEDIOS_ENABLE_SSL=ON`.
 
 ## Runtime
 
@@ -63,7 +65,7 @@ hold, and says which one failed:
   or world-readable, #636).
 
 Everything in a process shares the one transport, so the HTTP APIs
-(`/api/v1/scheduler`, `/api/v1/operator`, the node's executor API) are
+(`/api/v1/scheduler`, `/api/v1`, the node's executor API) are
 served over HTTPS as well, with the same client certificate requirement.
 A client without a certificate the CA signed, `curl` included, is refused
 at the handshake.
@@ -128,20 +130,24 @@ medios-controller --ip=10.0.0.1 --port=5050 --registry=in_memory \
 Start the node with the same variables pointing at `node-1.key` and
 `node-1.crt`.
 
-- **Recommended executor transport (`--http_executor_domain_sockets=true`, #636):**
-  When HTTP executors talk to the local node over a UNIX domain socket
-  (`--http_executor_domain_sockets=true`), they do not open a TCP/TLS
-  connection and **do not need `LIBPROCESS_SSL_KEY_FILE`** in
-  `--executor_environment_variables`. Keep `node-1.key` mode `0600` owned by
-  the node daemon user so task processes cannot read the node's TLS private
-  key.
-- **TCP executor transport fallback:** If executors connect to the node over
-  TCP (`--http_executor_domain_sockets=false`), pass TLS variables through
-  `--executor_environment_variables` using a dedicated localhost-only
-  executor certificate (`subjectAltName=IP:127.0.0.1`, or `node-1.key` only on
-  single-tenant nodes). `medios-executor` automatically strips
-  `LIBPROCESS_SSL_KEY_FILE` and `LIBPROCESS_SSL_KEY_PASSWORD` before forking
-  task commands and finish hooks (#636).
+- **Recommended executor transport (`--http_command_executor=true --http_executor_domain_sockets=true`, #636):**
+  When HTTP command executors talk to the local node over a UNIX domain socket
+  (`--http_command_executor=true --http_executor_domain_sockets=true`), they do
+  not open a TCP/TLS connection and **do not need `LIBPROCESS_SSL_KEY_FILE`**
+  in `--executor_environment_variables` (pair with
+  `--authenticate_http_executors=true --jwt_secret_key=/etc/medios/jwt.key` on
+  multi-user/task-switched nodes). Keep `node-1.key` mode `0600` owned by the
+  node daemon user so task processes cannot read the node's TLS private key.
+- **TCP executor transport fallback (including `docker_shell`):** Executors
+  using v0 libprocess TCP (`--http_command_executor=false` or
+  `medios-docker-executor`) connect to the node over TCP and require TLS
+  variables through `--executor_environment_variables` using a dedicated
+  localhost-only executor certificate (`subjectAltName=IP:127.0.0.1`, or
+  `node-1.key` only on single-tenant nodes). `medios-executor`,
+  `medios-docker-executor`, and command checks strip
+  `LIBPROCESS_SSL_KEY_FILE`, `LIBPROCESS_SSL_KEY_PASSWORD`, and
+  `MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN` before forking task, observer, and
+  finish-hook commands (#636).
 
 ```
 LIBPROCESS_SSL_ENABLED=true \
@@ -154,6 +160,8 @@ LIBPROCESS_SSL_VERIFY_IPADD=true \
 LIBPROCESS_SSL_HOSTNAME_VALIDATION_SCHEME=openssl \
 medios-node --controller=10.0.0.1:5050 --ip=203.0.113.7 --port=5051 \
   --work_dir=/var/lib/medios/node \
+  --launcher_dir=/opt/medios/bin \
+  --http_command_executor=true \
   --http_executor_domain_sockets=true
 ```
 
@@ -213,11 +221,15 @@ the controller sees.
   (#635, #637, #643).** Mutual TLS verifies that a peer holds a certificate
   signed by the cluster CA and matching its IP; it does not bind a certificate
   to a specific framework principal, node ID, or operator role. Production
-  deployments must also enable `--authenticate_frameworks=true`,
-  `--authenticate_http_frameworks=true`, `--authenticate_nodes=true`,
+  deployments must also enable `--root_submissions=false`,
+  `--authenticate_http_frameworks=true`, `--http_framework_authenticators=basic`,
   `--authenticate_http_readwrite=true`, `--authenticate_http_readonly=true`,
-  `--authenticate_http_executors=true`, and `--acls` (with `permissive: false`
-  and `ACT_FOR_PRINCIPAL` rules per `DR-037`).
+  `--http_command_executor=true`, `--authenticate_http_executors=true`,
+  `--jwt_secret_key=/etc/medios/jwt.key`, and `--acls` (with `permissive: false`
+  and `ACT_FOR_PRINCIPAL` rules per `DR-037`). Note that in-tree v0
+  `--authenticators=identity_assertion` asserts principals without verifying
+  shared secrets, so HTTP v1 framework auth (`basic` or proxy-gated
+  `trusted_header`) plus mTLS is the cryptographic authentication boundary.
 
 ## What is not provided
 

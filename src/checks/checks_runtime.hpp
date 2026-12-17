@@ -23,8 +23,11 @@
 #include <medios/medios.hpp>
 
 #include <process/http.hpp>
+#include <process/subprocess.hpp>
 
+#include <stout/lambda.hpp>
 #include <stout/option.hpp>
+#include <stout/try.hpp>
 
 namespace medios {
 namespace internal {
@@ -40,6 +43,12 @@ struct Plain
 
   // The target task's pid used to enter the specified namespaces.
   Option<pid_t> taskPid;
+
+  // Optional launcher callback that runs COMMAND checks through
+  // `medios-containerizer launch` with the task's user, rootfs, capabilities,
+  // namespaces, and scrubbed environment.
+  Option<lambda::function<Try<process::Subprocess>(const CommandInfo&)>>
+    commandLauncher = None();
 };
 
 // `Nested` contains the runtime information for nested containers created by

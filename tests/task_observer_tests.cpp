@@ -205,6 +205,49 @@ TEST_F(TaskObserverRecordTest, NoObserversAreNotRendered)
   EXPECT_NONE(rendered->find<JSON::Array>("observers"));
 }
 
+
+TEST_F(TaskObserverRecordTest, RedactsSecretValuesInRenderedCommandEnvironment)
+{
+  TaskInfo info = taskInfo();
+  Environment::Variable* secretVar =
+    info.mutable_command()->mutable_environment()->add_variables();
+  secretVar->set_name("API_KEY");
+  secretVar->set_type(Environment::Variable::SECRET);
+  secretVar->mutable_secret()->set_type(Secret::VALUE);
+  secretVar->mutable_secret()->mutable_value()->set_data("top-secret-token-99");
+
+  Environment::Variable* plainVar =
+    info.mutable_command()->mutable_environment()->add_variables();
+  plainVar->set_name("PUBLIC_MODE");
+  plainVar->set_type(Environment::Variable::VALUE);
+  plainVar->set_value("demo");
+
+  const CommandInfo& cmd = info.command();
+  std::ostringstream out;
+  out << jsonify([&cmd](JSON::ObjectWriter* writer) {
+    medios::json(writer, cmd);
+  });
+  const string renderedJson = out.str();
+  // `Secret::Value.data` is a protobuf `bytes` field (base64-encoded in JSON),
+  // so verify neither the raw secret nor its base64 appears, and that
+  // base64("<REDACTED>") == "PFJFREFDVEVEPg==" is emitted instead.
+  EXPECT_EQ(string::npos, renderedJson.find("top-secret-token-99"))
+    << renderedJson;
+  EXPECT_EQ(string::npos, renderedJson.find("dG9wLXNlY3JldC10b2tlbi05OQ=="))
+    << renderedJson;
+  EXPECT_NE(string::npos, renderedJson.find("PFJFREFDVEVEPg=="))
+    << renderedJson;
+  EXPECT_NE(string::npos, renderedJson.find("PUBLIC_MODE"))
+    << renderedJson;
+}
+
+
+TEST_F(TaskObserverRecordTest, EmptyOrWhitespaceJsonFailsWithoutPointerOverflow)
+{
+  EXPECT_ERROR(JSON::parse(""));
+  EXPECT_ERROR(JSON::parse("   \t\r\n  "));
+}
+
 } // namespace tests {
 } // namespace internal {
 } // namespace medios {

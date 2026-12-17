@@ -2276,6 +2276,143 @@ TEST_F(TaskProgressNodeTest, InvalidProgressNeverReachesTheCheckpoint)
   driver.join();
 }
 
+
+// Verifies that the controller rejects forged or malformed node-to-controller
+// libprocess RPCs (`StatusUpdateMessage`, `UpdateNodeMessage`,
+// `UpdateOperationStatusMessage`, `ExitedExecutorMessage`) from non-node
+// senders or missing previously-CHECKed fields without crashing or mutating
+// running task state.
+TEST_F(TaskProgressNodeTest, ControllerDropsForgedAndMalformedNodeRpcs)
+{
+  Try<Owned<cluster::Controller>> controller = StartController();
+  ASSERT_SOME(controller);
+
+  Owned<ControllerDetector> detector = controller.get()->createDetector();
+
+  MockExecutor exec(DEFAULT_EXECUTOR_ID);
+  TestContainerizer containerizer(&exec);
+
+  Try<Owned<cluster::Node>> node = StartNode(detector.get(), &containerizer);
+  ASSERT_SOME(node);
+
+  MockScheduler sched;
+  MediosSchedulerDriver driver(
+      &sched, DEFAULT_FRAMEWORK_INFO, controller.get()->pid, DEFAULT_CREDENTIAL);
+
+  Future<FrameworkID> frameworkId;
+  EXPECT_CALL(sched, registered(&driver, _, _))
+    .WillOnce(FutureArg<1>(&frameworkId));
+
+  Future<vector<Offer>> offers;
+  EXPECT_CALL(sched, resourceOffers(&driver, _))
+    .WillOnce(FutureArg<1>(&offers))
+    .WillRepeatedly(Return());
+
+  ExecutorDriver* execDriver = nullptr;
+  EXPECT_CALL(exec, registered(_, _, _, _))
+    .WillOnce(SaveArg<0>(&execDriver));
+
+  EXPECT_CALL(exec, launchTask(_, _))
+    .WillOnce(SendStatusUpdateFromTask(TASK_RUNNING));
+
+  Future<TaskStatus> running;
+  EXPECT_CALL(sched, statusUpdate(&driver, _))
+    .WillOnce(FutureArg<1>(&running));
+
+  driver.start();
+
+  AWAIT_READY(frameworkId);
+  AWAIT_READY(offers);
+  ASSERT_FALSE(offers->empty());
+
+  const NodeID nodeId = offers->at(0).node_id();
+  TaskInfo task = createTask(offers->at(0), "", DEFAULT_EXECUTOR_ID);
+  driver.launchTasks(offers->at(0).id(), {task});
+
+  AWAIT_READY(running);
+  ASSERT_EQ(TASK_RUNNING, running->state());
+
+  const UPID attacker("attacker@127.0.0.1:1");
+
+  // 1. Malformed StatusUpdateMessage with empty `pid` (previously CHECK_NE).
+  {
+    StatusUpdateMessage msg;
+    msg.mutable_update()->mutable_framework_id()->CopyFrom(frameworkId.get());
+    msg.mutable_update()->mutable_node_id()->CopyFrom(nodeId);
+    msg.mutable_update()->set_timestamp(Clock::now().secs());
+    msg.mutable_update()->set_uuid(id::UUID::random().toBytes());
+    msg.mutable_update()->mutable_status()->mutable_task_id()->CopyFrom(
+        task.task_id());
+    msg.mutable_update()->mutable_status()->set_state(TASK_FAILED);
+    process::post(attacker, controller.get()->pid, msg);
+  }
+
+  // 2. Forged StatusUpdateMessage claiming `node->pid` in payload `pid` (and
+  // omitting `status.uuid`, previously CHECK) but sent from `attacker` UPID,
+  // plus a message from `node->pid` omitting `status.uuid`.
+  {
+    StatusUpdateMessage msg;
+    msg.set_pid(stringify(node.get()->pid));
+    msg.mutable_update()->mutable_framework_id()->CopyFrom(frameworkId.get());
+    msg.mutable_update()->mutable_node_id()->CopyFrom(nodeId);
+    msg.mutable_update()->set_timestamp(Clock::now().secs());
+    msg.mutable_update()->set_uuid(id::UUID::random().toBytes());
+    msg.mutable_update()->mutable_status()->mutable_task_id()->CopyFrom(
+        task.task_id());
+    msg.mutable_update()->mutable_status()->set_state(TASK_KILLED);
+    process::post(attacker, controller.get()->pid, msg);
+    process::post(node.get()->pid, controller.get()->pid, msg);
+  }
+
+  // 3. Malformed UpdateOperationStatusMessage missing `node_id` and
+  // `framework_id` (previously two separate CHECK crashes).
+  {
+    UpdateOperationStatusMessage opMsg;
+    opMsg.mutable_status()->set_state(OPERATION_FAILED);
+    process::post(attacker, controller.get()->pid, opMsg);
+
+    UpdateOperationStatusMessage opMsg2;
+    opMsg2.mutable_node_id()->CopyFrom(nodeId);
+    opMsg2.mutable_status()->set_state(OPERATION_FAILED);
+    process::post(attacker, controller.get()->pid, opMsg2);
+    process::post(node.get()->pid, controller.get()->pid, opMsg2);
+  }
+
+  // 4. Forged ExitedExecutorMessage from `attacker` UPID.
+  {
+    ExitedExecutorMessage exited;
+    exited.mutable_node_id()->CopyFrom(nodeId);
+    exited.mutable_framework_id()->CopyFrom(frameworkId.get());
+    exited.mutable_executor_id()->CopyFrom(DEFAULT_EXECUTOR_ID);
+    exited.set_status(1);
+    process::post(attacker, controller.get()->pid, exited);
+  }
+
+  Clock::pause();
+  Clock::settle();
+  Clock::resume();
+
+  // Legitimate executor update still arrives cleanly at the scheduler.
+  Future<TaskStatus> finished;
+  EXPECT_CALL(sched, statusUpdate(&driver, _))
+    .WillOnce(FutureArg<1>(&finished));
+
+  ASSERT_TRUE(execDriver != nullptr);
+  TaskStatus okStatus;
+  okStatus.mutable_task_id()->CopyFrom(task.task_id());
+  okStatus.set_state(TASK_FINISHED);
+  execDriver->sendStatusUpdate(okStatus);
+
+  AWAIT_READY(finished);
+  EXPECT_EQ(TASK_FINISHED, finished->state());
+
+  EXPECT_CALL(exec, shutdown(_))
+    .Times(AtMost(1));
+
+  driver.stop();
+  driver.join();
+}
+
 } // namespace tests {
 } // namespace internal {
 } // namespace medios {

@@ -120,7 +120,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/_deps
-          key: ubuntu-24.04-g++-release-deps-${{ hashFiles('cmake/Dependencies.cmake') }}
+          key: ubuntu-24.04-g++-release-deps-${{ hashFiles('cmake/Dependencies.cmake', 'cmake/patches/**') }}
 
       # The node release configuration: RelWithDebInfo
       # so a crash on a node is diagnosed from its core, tests off because a
@@ -135,9 +135,15 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DMEDIOS_BUILD_TESTS=OFF \
             -DMEDIOS_ENABLE_NVML=ON \
+            -DMEDIOS_ENABLE_SSL=ON \
+            -DMEDIOS_ENABLE_SECCOMP_ISOLATOR=ON \
             | tee configure.log
           grep -q 'NVML: enabled' configure.log || {
             echo 'configure did not report "NVML: enabled"; refusing to ship a stub'
+            exit 1
+          }
+          grep -q 'SSL: enabled' configure.log || {
+            echo 'configure did not report "SSL: enabled"; refusing to ship plaintext-only release'
             exit 1
           }
 
@@ -189,7 +195,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: build/_deps
-          key: ubuntu-24.04-g++-release-deps-${{ hashFiles('cmake/Dependencies.cmake') }}
+          key: ubuntu-24.04-g++-release-deps-${{ hashFiles('cmake/Dependencies.cmake', 'cmake/patches/**') }}
 
       # The relative prefix is safe: the root CMakeLists.txt install block
       # absolutizes CMAKE_INSTALL_PREFIX before deriving bin/ and lib/.
@@ -213,6 +219,8 @@ jobs:
             "cmake_build_type": "RelWithDebInfo",
             "medios_build_tests": false,
             "medios_enable_nvml": true,
+            "medios_enable_ssl": true,
+            "medios_enable_seccomp_isolator": true,
             "compiler": "$(g++ --version | head -1)",
             "cmake": "$(cmake --version | head -1)",
             "runner": "${{ inputs.runs_on || 'ubuntu-24.04' }}",

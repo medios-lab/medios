@@ -22,6 +22,7 @@
 #include <stout/error.hpp>
 #include <stout/none.hpp>
 #include <stout/option.hpp>
+#include <stout/try.hpp>
 
 #include <medios/uri/uri.hpp>
 
@@ -57,6 +58,12 @@ URI redact(const URI& uri);
 // rejects loopback and RFC1918 private IP literals (#386).
 Option<Error> validateNetworkTarget(const URI& uri);
 Option<Error> validateUrlTarget(const std::string& url);
+
+// Validates `url` and, when its authority names a DNS hostname rather than an
+// IP literal, resolves and validates every returned A/AAAA record (failing
+// closed on DNS resolution errors) and returns a `host:port:ip` entry suitable
+// for `curl --resolve` to prevent DNS-rebinding TOCTOU.
+Try<Option<std::string>> resolveCurlPin(const std::string& url);
 
 
 // Validates that a local filesystem URI path is permitted by

@@ -751,7 +751,7 @@ static Future<MessageEvent*> parse(const Request& request)
     }
   }
 
-  if (from.isNone()) {
+  if (from.isNone() || !from.get()) {
     return Failure("Failed to determine sender from request headers");
   }
 
@@ -1123,6 +1123,24 @@ bool initialize(
   foreach (const flags::Warning& warning, load->warnings) {
     LOG(WARNING) << warning.message;
   }
+
+#ifndef USE_SSL_SOCKET
+  {
+    const Option<string> sslEnabledEnv =
+      os::getenv("LIBPROCESS_SSL_ENABLED").isSome()
+        ? os::getenv("LIBPROCESS_SSL_ENABLED")
+        : os::getenv("SSL_ENABLED");
+    if (sslEnabledEnv.isSome()) {
+      const string lowered = strings::lower(strings::trim(sslEnabledEnv.get()));
+      if (!lowered.empty() && lowered != "false" && lowered != "0") {
+        EXIT(EXIT_FAILURE)
+          << "LIBPROCESS_SSL_ENABLED=" << sslEnabledEnv.get()
+          << " was requested, but this binary was built without TLS support"
+          << " (MEDIOS_ENABLE_SSL=OFF); refusing to fall back to plaintext";
+      }
+    }
+  }
+#endif // USE_SSL_SOCKET
 
   uint16_t port = 0;
 

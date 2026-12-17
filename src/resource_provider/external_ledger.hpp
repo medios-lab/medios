@@ -281,6 +281,28 @@ public:
     }
   }
 
+  size_t activeClaimsCount() const
+  {
+    size_t count = 0;
+    for (const auto& kv : claims_) {
+      if (!kv.second.released && !kv.second.settled) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+  size_t settledClaimsCount() const
+  {
+    size_t count = 0;
+    for (const auto& kv : claims_) {
+      if (kv.second.settled) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
 private:
   ClaimEntry* findClaimMutable(
       const std::string& claimId,

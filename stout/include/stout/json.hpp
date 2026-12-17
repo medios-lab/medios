@@ -997,10 +997,12 @@ inline Try<Value> parse(const std::string& s)
   // stream, it will quietly ignore trailing non-whitespace characters. We would
   // rather throw an error, however, so use `last_char` to check for this.
   //
-  // TODO(alexr): Address cases when `s` is empty or consists only of whitespace
-  // characters.
-  const char* lastVisibleChar =
-    parseBegin + s.find_last_not_of(strings::WHITESPACE);
+  const size_t lastVisibleOffset = s.find_last_not_of(strings::WHITESPACE);
+  if (lastVisibleOffset == std::string::npos) {
+    return Error("Syntax error: empty JSON input");
+  }
+
+  const char* lastVisibleChar = parseBegin + lastVisibleOffset;
 
   // Parse the string, returning a pointer to the character immediately
   // following the last one parsed. Convert exceptions to `Error`s.

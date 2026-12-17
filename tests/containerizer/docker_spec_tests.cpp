@@ -436,6 +436,19 @@ TEST_F(DockerSpecTest, ParseV1ImageManifest)
 }
 
 
+TEST_F(DockerSpecTest, RejectsPathTraversalInV1ImageManifestId)
+{
+  EXPECT_ERROR(spec::v1::parse(R"~({"id": "../../etc/pwn"})~"));
+  EXPECT_ERROR(spec::v1::parse(R"~({"id": ""})~"));
+  EXPECT_ERROR(spec::v1::parse(R"~({"architecture": "amd64"})~"));
+  EXPECT_ERROR(spec::v1::parse(
+      R"~({"id": "d7057cb02084", "parent": "../escape"})~"));
+  EXPECT_ERROR(spec::v1::parse(
+      R"~({"id": "d7057cb02084", "container": "a/b"})~"));
+  EXPECT_SOME(spec::v1::parse(R"~({"id": "456"})~"));
+}
+
+
 TEST_F(DockerSpecTest, ParseV2ImageManifest)
 {
   Try<JSON::Object> json = JSON::parse<JSON::Object>(

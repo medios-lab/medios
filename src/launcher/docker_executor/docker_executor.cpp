@@ -57,6 +57,7 @@
 #include <stout/lambda.hpp>
 #include <stout/nothing.hpp>
 #include <stout/os.hpp>
+#include <stout/os/realpath.hpp>
 #include <stout/option.hpp>
 #include <stout/stringify.hpp>
 #include <stout/try.hpp>
@@ -282,15 +283,53 @@ private:
 
 
   // Forks one observer as a host-side child of this executor, with the
-  // task's sandbox as its working directory and this executor's own
-  // environment. The task's uid lives inside the container, so an observer
-  // here runs as this executor does and its command must be a host command
-  // (DR-041).
+  // task's sandbox as its working directory and a scrubbed copy of this
+  // executor's environment. When `--observer_allowed_prefix` is configured on
+  // the node (`MEDIOS_OBSERVER_ALLOWED_PREFIX`), shell observers are refused
+  // and the observer executable must resolve inside that canonical prefix.
   static Try<process::Subprocess> forkObserver(
       const medios::TaskObserver& declaration,
       const std::string& stderrPath,
       const std::string& sandboxDir)
   {
+    const Option<std::string> allowedPrefix =
+      os::getenv("MEDIOS_OBSERVER_ALLOWED_PREFIX");
+    if (allowedPrefix.isSome() && !strings::trim(allowedPrefix.get()).empty()) {
+      if (declaration.command().shell()) {
+        return Error(
+            "shell observers are disabled when --observer_allowed_prefix is"
+            " set");
+      }
+
+      const Result<std::string> canonicalPrefix =
+        os::realpath(strings::trim(allowedPrefix.get()));
+      if (!canonicalPrefix.isSome()) {
+        return Error(
+            "failed to resolve --observer_allowed_prefix '" +
+            allowedPrefix.get() + "'");
+      }
+
+      const Result<std::string> canonicalCommand =
+        os::realpath(declaration.command().value());
+      if (!canonicalCommand.isSome()) {
+        return Error(
+            "failed to resolve observer executable '" +
+            declaration.command().value() + "'");
+      }
+
+      const std::string prefixDir =
+        strings::remove(canonicalPrefix.get(), "/", strings::SUFFIX);
+      const bool insidePrefix =
+        canonicalCommand.get() == canonicalPrefix.get() ||
+        (!prefixDir.empty() &&
+         strings::startsWith(canonicalCommand.get(), prefixDir + "/"));
+      if (!insidePrefix) {
+        return Error(
+            "observer executable '" + canonicalCommand.get() +
+            "' is outside allowed prefix '" + canonicalPrefix.get() + "'");
+      }
+    }
+
     std::string path;
     std::vector<std::string> argv;
 
@@ -305,6 +344,19 @@ private:
       }
     }
 
+    std::map<std::string, std::string> scrubbedEnv;
+    foreachpair (
+        const std::string& name, const std::string& value, os::environment()) {
+      if (name == "LIBPROCESS_SSL_KEY_FILE" ||
+          name == "LIBPROCESS_SSL_KEY_PASSWORD" ||
+          name == "SSL_KEY_FILE" ||
+          name == "SSL_KEY_PASSWORD" ||
+          name == "MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN") {
+        continue;
+      }
+      scrubbedEnv[name] = value;
+    }
+
     // An observer reports by writing, so it is given no stdin. Its stderr
     // is a sandbox file rather than this executor's, which would land in
     // the task's own `stderr` and read as the container's.
@@ -315,7 +367,7 @@ private:
         process::Subprocess::PIPE(),
         process::Subprocess::PATH(stderrPath),
         nullptr,
-        None(),
+        scrubbedEnv,
         None(),
         {},
         {process::Subprocess::ChildHook::CHDIR(sandboxDir),
@@ -689,13 +741,13 @@ private:
     // cache miss. true: always pull, ignoring local cache.
     const bool forcePull = task.container().docker().force_pull_image();
     const std::pair<Option<int>, std::string> inspect = dockerCapture(
-        {"docker", "image", "inspect", image, "--format", "{{.Id}}"});
+        {"docker", "image", "inspect", "--format", "{{.Id}}", "--", image});
     const bool inLocalCache =
         inspect.first.isSome() && inspect.first.get() == 0;
 
     if (forcePull || !inLocalCache) {
       const std::pair<Option<int>, std::string> pull =
-          dockerCapture({"docker", "pull", image});
+          dockerCapture({"docker", "pull", "--", image});
       if (pull.first.isNone() || pull.first.get() != 0) {
         // Name the step that was tried so the message describes the whole
         // chain (cache miss, then failed pull), not just the pull error.
@@ -769,6 +821,7 @@ private:
     // The task's network and published ports, resolved above.
     argv.insert(argv.end(), network->begin(), network->end());
 
+    argv.push_back("--");
     argv.push_back(image);
 
     // User command.

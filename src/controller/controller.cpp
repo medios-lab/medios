@@ -6493,6 +6493,14 @@ void Controller::executorMessage(
     return;
   }
 
+  if (from != node->pid) {
+    LOG(WARNING) << "Ignoring executor message from unauthorized sender "
+                 << from << " claiming node " << *node;
+
+    metrics->invalid_executor_to_framework_messages++;
+    return;
+  }
+
   Framework* framework = getFramework(frameworkId);
 
   if (framework == nullptr) {
@@ -7949,7 +7957,9 @@ void Controller::updateFramework(
 }
 
 
-void Controller::updateNode(UpdateNodeMessage&& message)
+void Controller::updateNode(
+    const UPID& from,
+    UpdateNodeMessage&& message)
 {
   ++metrics->messages_update_node;
 
@@ -7970,6 +7980,12 @@ void Controller::updateNode(UpdateNodeMessage&& message)
 
   if (node == nullptr) {
     LOG(WARNING) << "Ignoring update on removed node " << nodeId;
+    return;
+  }
+
+  if (from != node->pid) {
+    LOG(WARNING) << "Ignoring node update on " << *node
+                 << " from unauthorized sender " << from;
     return;
   }
 
@@ -8570,7 +8586,9 @@ void Controller::updateNodeUnavailability(
 // because the status updates will be sent by the node.
 //
 // TODO(vinod): Add a benchmark test for status update handling.
-void Controller::statusUpdate(StatusUpdateMessage&& statusUpdateMessage)
+void Controller::statusUpdate(
+    const UPID& from,
+    StatusUpdateMessage&& statusUpdateMessage)
 {
   // Progress is what a task says about itself, so the controller validates
   // it before recording it or forwarding it. A bad report is an
@@ -8617,9 +8635,14 @@ void Controller::statusUpdate(StatusUpdateMessage&& statusUpdateMessage)
   const StatusUpdate& update = statusUpdateMessage.update();
   const UPID& pid = statusUpdateMessage.pid();
 
-  CHECK_NE(pid, UPID());
-
   ++metrics->messages_status_update;
+
+  if (pid == UPID()) {
+    LOG(WARNING) << "Ignoring status update " << update
+                 << " with empty node UPID from " << from;
+    metrics->invalid_status_updates++;
+    return;
+  }
 
   if (nodes.removed.get(update.node_id()).isSome()) {
     // If the node has been removed, drop the status update. The
@@ -8645,6 +8668,16 @@ void Controller::statusUpdate(StatusUpdateMessage&& statusUpdateMessage)
     return;
   }
 
+  if (from != node->pid || pid != node->pid) {
+    LOG(WARNING) << "Ignoring status update " << update
+                 << " for node " << *node
+                 << " from unauthorized sender " << from
+                 << " (pid: " << pid << ")";
+
+    metrics->invalid_status_updates++;
+    return;
+  }
+
   Try<id::UUID> uuid = id::UUID::fromBytes(update.uuid());
   if (uuid.isError()) {
     LOG(WARNING) << "Ignoring status update "
@@ -8655,10 +8688,16 @@ void Controller::statusUpdate(StatusUpdateMessage&& statusUpdateMessage)
     return;
   }
 
-  LOG(INFO) << "Status update " << update << " from node " << *node;
+  if (!update.status().has_uuid()) {
+    LOG(WARNING) << "Ignoring status update " << update
+                 << " from node " << *node
+                 << " missing status UUID";
 
-  // Nodes >= 0.26 should always correctly set task status uuid.
-  CHECK(update.status().has_uuid());
+    ++metrics->invalid_status_updates;
+    return;
+  }
+
+  LOG(INFO) << "Status update " << update << " from node " << *node;
 
   bool validStatusUpdate = true;
 
@@ -8754,14 +8793,28 @@ void Controller::forward(
 }
 
 
-void Controller::updateOperationStatus(UpdateOperationStatusMessage&& update)
+void Controller::updateOperationStatus(
+    const UPID& from,
+    UpdateOperationStatusMessage&& update)
 {
-  CHECK(update.has_node_id())
-    << "External resource provider is not supported yet";
-
   ++metrics->messages_operation_status_update;
 
+  if (!update.has_node_id()) {
+    LOG(WARNING) << "Ignoring operation status update missing node_id from "
+                 << from;
+    ++metrics->invalid_operation_status_updates;
+    return;
+  }
+
   const NodeID& nodeId = update.node_id();
+
+  Node* node = nodes.registered.get(nodeId);
+  if (node != nullptr && from != node->pid) {
+    LOG(WARNING) << "Ignoring operation status update for node " << *node
+                 << " from unauthorized sender " << from;
+    ++metrics->invalid_operation_status_updates;
+    return;
+  }
 
   // While currently only frameworks can initiate operations which request
   // feedback, in some cases such as controller/node reconciliation, the framework
@@ -8775,7 +8828,12 @@ void Controller::updateOperationStatus(UpdateOperationStatusMessage&& update)
   // node. Since the operation UUID is not known, there is nothing for the
   // controller to do but forward the update to the framework and return.
   if (!update.has_operation_uuid()) {
-    CHECK_SOME(frameworkId);
+    if (node == nullptr || frameworkId.isNone()) {
+      LOG(WARNING) << "Ignoring operation status update without operation_uuid"
+                   << " from " << from;
+      ++metrics->invalid_operation_status_updates;
+      return;
+    }
 
     // Forward the status update to the framework.
     Framework* framework = getFramework(frameworkId.get());
@@ -8791,8 +8849,6 @@ void Controller::updateOperationStatus(UpdateOperationStatusMessage&& update)
 
     return;
   }
-
-  Node* node = nodes.registered.get(nodeId);
 
   const UUID& uuid = update.operation_uuid();
 
@@ -8997,6 +9053,15 @@ void Controller::exitedExecutor(
     LOG(WARNING) << "Ignoring exited executor '" << executorId
                  << "' of framework " << frameworkId
                  << " on unknown node " << nodeId;
+
+    return;
+  }
+
+  if (from != node->pid) {
+    LOG(WARNING) << "Ignoring exited executor '" << executorId
+                 << "' of framework " << frameworkId
+                 << " on node " << *node
+                 << " from unauthorized sender " << from;
 
     return;
   }
@@ -10313,6 +10378,12 @@ void Controller::authenticate(
   //       This is safe because the client (node) will be informed
   //       about this discrepancy via ping messages so that it can
   //       reregister.
+
+  if (from != UPID() && from.address != pid.address) {
+    LOG(WARNING) << "Ignoring authentication request for " << pid
+                 << " sent from mismatched peer address " << from;
+    return;
+  }
 
   bool erased = authenticated.erase(pid) > 0;
 

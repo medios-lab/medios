@@ -1806,6 +1806,7 @@ int main(int argc, char** argv)
   value = os::getenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
   if (value.isSome()) {
     authorizationHeader = "Bearer " + value.get();
+    os::eraseenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
   }
 
   Owned<medios::internal::DefaultExecutor> executor(

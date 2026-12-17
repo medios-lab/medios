@@ -10725,6 +10725,12 @@ map<string, string> executorEnvironment(
     environment["MEDIOS_DOMAIN_SOCKET"] = *flags.domain_socket_location;
   }
 
+  if (flags.observer_allowed_prefix.isSome() &&
+      !strings::trim(flags.observer_allowed_prefix.get()).empty()) {
+    environment["MEDIOS_OBSERVER_ALLOWED_PREFIX"] =
+      strings::trim(flags.observer_allowed_prefix.get());
+  }
+
   // Set executor's shutdown grace period. If set, the customized value
   // from `ExecutorInfo` overrides the default from node flags.
   Duration executorShutdownGracePeriod = flags.executor_shutdown_grace_period;

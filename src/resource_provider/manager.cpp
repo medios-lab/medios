@@ -179,11 +179,13 @@ public:
 private:
   void subscribe(
       const StreamingHttpConnection<v1::resource_provider::Event>& http,
-      const Call::Subscribe& subscribe);
+      const Call::Subscribe& subscribe,
+      const Option<Principal>& principal);
 
   void _subscribe(
       const Future<bool>& admitResourceProvider,
-      Owned<ResourceProvider> resourceProvider);
+      Owned<ResourceProvider> resourceProvider,
+      const Option<Principal>& principal);
 
   void updateOperationStatus(
       ResourceProvider* resourceProvider,
@@ -220,6 +222,7 @@ private:
         medios::resource_provider::registry::ResourceProvider>
       known;
     hashmap<string, ResourceProviderID> admittingExternalNames;
+    hashmap<ResourceProviderID, Principal> principals;
   } resourceProviders;
 
   struct Metrics
@@ -395,6 +398,17 @@ Future<http::Response> ResourceProviderManagerProcess::api(
                 "endpoint, not a node");
           }
 
+          if (rpInfo.has_id() &&
+              this->resourceProviders.principals.contains(rpInfo.id())) {
+            const Principal& owner =
+              this->resourceProviders.principals.at(rpInfo.id());
+            if (principal.isNone() || principal.get() != owner) {
+              return http::Forbidden(
+                  "Resource provider " + stringify(rpInfo.id()) +
+                  " is owned by a different principal");
+            }
+          }
+
           // We default to JSON 'Content-Type' in the response since an empty
           // 'Accept' header results in all media types considered acceptable.
           ContentType acceptType = ContentType::JSON;
@@ -429,9 +443,21 @@ Future<http::Response> ResourceProviderManagerProcess::api(
           StreamingHttpConnection<v1::resource_provider::Event> http(
               pipe.writer(), acceptType, streamId);
 
-          this->subscribe(http, call.subscribe());
+          this->subscribe(http, call.subscribe(), principal);
 
           return std::move(ok);
+        }
+
+        if (this->resourceProviders.principals.contains(
+                call.resource_provider_id())) {
+          const Principal& owner =
+            this->resourceProviders.principals.at(call.resource_provider_id());
+          if (principal.isNone() || principal.get() != owner) {
+            return http::Forbidden(
+                "Resource provider " +
+                stringify(call.resource_provider_id()) +
+                " is owned by a different principal");
+          }
         }
 
         if (!this->resourceProviders.subscribed.contains(
@@ -842,7 +868,8 @@ Future<Nothing> ResourceProviderManagerProcess::publishResources(
 
 void ResourceProviderManagerProcess::subscribe(
     const StreamingHttpConnection<v1::resource_provider::Event>& http,
-    const Call::Subscribe& subscribe)
+    const Call::Subscribe& subscribe,
+    const Option<Principal>& principal)
 {
   const ResourceProviderInfo& resourceProviderInfo =
     subscribe.resource_provider_info();
@@ -929,14 +956,20 @@ void ResourceProviderManagerProcess::subscribe(
       self(),
       &ResourceProviderManagerProcess::_subscribe,
       lambda::_1,
-      std::move(resourceProvider)));
+      std::move(resourceProvider),
+      principal));
 }
 
 
 void ResourceProviderManagerProcess::_subscribe(
     const Future<bool>& admitResourceProvider,
-    Owned<ResourceProvider> resourceProvider)
+    Owned<ResourceProvider> resourceProvider,
+    const Option<Principal>& principal)
 {
+  if (principal.isSome() && resourceProvider->info.has_id()) {
+    resourceProviders.principals.put(
+        resourceProvider->info.id(), principal.get());
+  }
   if (resourceProvider->info.has_external()) {
     resourceProviders.admittingExternalNames.erase(
         resourceProvider->info.name());

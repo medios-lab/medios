@@ -98,9 +98,9 @@ Future<Nothing> fetchWithRedirects(
     const Option<Duration>& stallTimeout,
     int redirectsRemaining)
 {
-  Option<Error> targetError = uri::validateUrlTarget(currentUrl);
-  if (targetError.isSome()) {
-    return Failure(targetError->message);
+  Try<Option<string>> curlPin = uri::resolveCurlPin(currentUrl);
+  if (curlPin.isError()) {
+    return Failure(curlPin.error());
   }
 
   const string curl = "curl";
@@ -112,9 +112,13 @@ Future<Nothing> fetchWithRedirects(
     "--proto", "=http,https",
     "--proto-redir", "=http,https",
     "-w", "%{http_code}\n%{redirect_url}",
-    "-o", output,         // Write output to the file.
-    currentUrl
+    "-o", output          // Write output to the file.
   };
+
+  if (curlPin->isSome()) {
+    argv.push_back("--resolve");
+    argv.push_back(curlPin->get());
+  }
 
   // Add a timeout for curl to abort when the download speed keeps low
   // (1 byte per second by default) for the specified duration. See:
@@ -124,6 +128,8 @@ Future<Nothing> fetchWithRedirects(
     argv.push_back(
         std::to_string(static_cast<long>(stallTimeout->secs())));
   }
+
+  argv.push_back(currentUrl);
 
   Try<Subprocess> s = subprocess(
       curl,

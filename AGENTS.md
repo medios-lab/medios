@@ -69,6 +69,7 @@ subscribe = {
         "framework_info": {
             "user": pwd.getpwuid(os.getuid()).pw_name,
             "name": "hello-agent",
+            "principal": "operator:hello-agent",
         }
     }
 }
@@ -106,6 +107,7 @@ for chunk in r.iter_content(chunk_size=4096):
             task = {
                 "name": "hello",
                 "task_id": {"value": "hello-001"},
+                "principal": "run:hello-001",
                 "node_id": offer["node_id"],  # see note below
                 "resources": [
                     {"name": "cpus", "type": "SCALAR", "scalar": {"value": 0.5}},
@@ -188,7 +190,7 @@ A `TaskInfo` carries one of:
 
 A command or container task can also have the node fetch artifacts into its sandbox first — a binary, an archive, a config — by listing them in `command.uris` (over `http(s)://` or `file://`). This is how you deliver a job binary without pre-staging or SSH. See [task-uris.md](docs/task-uris.md).
 
-The minimum required fields on a `TaskInfo` are `name`, `task_id`, `node_id` (from the offer), `resources`, and one of `command` / `container` / `executor`.
+The minimum required fields on a `TaskInfo` are `name`, `task_id`, `principal` (matching `(operator|team|run):<name>` per DR-037), `node_id` (from the offer), `resources`, and one of `command` / `container` / `executor`.
 
 ## What resources look like
 
@@ -204,7 +206,7 @@ An offer's `resources` is a list of typed scalar/range/set values:
 ]
 ```
 
-To launch a task you carve out a subset and put it in the `TaskInfo.resources` field. The node enforces what you took.
+To launch a task you carve out a subset and put it in the `TaskInfo.resources` field. Under `--containerizers=medios` on Linux with `cgroups/cpu,cgroups/mem,disk/du`, `--cgroups_enable_cfs=true`, and `--enforce_container_disk_quota=true`, the node enforces those limits (default `posix/cpu,posix/mem` and `docker_shell` account for offers without enforcing hard CPU/memory quotas).
 
 GPU offers come from the Nvidia GPU isolator per DR-027. Tasks request `gpus` as a scalar resource just like `cpus`.
 
@@ -229,10 +231,10 @@ To receive coordinated external offers alongside node compute in a **single `OFF
 ## What medios will NOT do for you
 
 - Schedule. You decide which tasks go on which offers. The platform has no built-in algorithm.
-- Authenticate. Default is `identity_assertion` — your framework asserts its principal and the controller takes your word for it (per DR-029, #120). For real auth, plug a module in via `--authenticators`.
+- Authenticate by default. Default v0 auth is `identity_assertion` (per DR-029, #120) and HTTP auth flags default to `false`. For authenticated HTTP v1 schedulers, enable `--authenticate_http_frameworks=true --http_framework_authenticators=basic --credentials=...` (and mTLS; see [docs/medios-security.md](docs/medios-security.md)).
 - Persist your state. Your scheduler is responsible for its own checkpointing if it needs to survive a restart. The controller does not remember your framework's intent — it only knows which tasks are currently running.
-- Multi-tenant fairness. No DRF weighting, no quotas, no preemption between frameworks. The deployment is single-tenant or trusted-tenant by design.
-- Serve a UI. There's no built-in dashboard. Use `/api/v1/operator` to query state from your own tooling.
+- Preempt between frameworks. Role weights and quotas exist on the hierarchical DRF allocator, but running tasks are not preempted. The deployment is single-tenant or trusted-tenant by design.
+- Serve a full management UI (only a read-only overview page is served at `/` on the controller). Use `/api/v1` (the operator HTTP API) to query and manage state from your own tooling.
 
 ## Useful references
 
@@ -240,7 +242,7 @@ To receive coordinated external offers alongside node compute in a **single `OFF
 - [docs/recordio.md](docs/recordio.md) — the wire framing for the subscribe event stream
 - [docs/design/principles/FAC3-0014-pure-scheduler.md](docs/design/principles/FAC3-0014-pure-scheduler.md) — the philosophical motivation + a Python reference scheduler in <100 lines
 - [docs/design/principles/FAC3-0017-offer-model.md](docs/design/principles/FAC3-0017-offer-model.md) — the resource-offer model, what it's good for, what it isn't
-- [docs/operator-http-api.md](docs/operator-http-api.md) — `/api/v1/operator` for querying cluster state
+- [docs/operator-http-api.md](docs/operator-http-api.md) — `/api/v1` operator API for querying cluster state
 - [docs/architecture.md](docs/architecture.md) — the controller/node split, isolators, containerizers
 
 ## Common gotchas
