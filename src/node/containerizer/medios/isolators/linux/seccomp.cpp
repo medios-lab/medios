@@ -17,6 +17,10 @@
 #include <sys/prctl.h>
 
 #include <stout/path.hpp>
+#include <stout/result.hpp>
+#include <stout/strings.hpp>
+
+#include <stout/os/realpath.hpp>
 
 #include "linux/seccomp/seccomp_parser.hpp"
 
@@ -114,10 +118,42 @@ Future<Option<ContainerLaunchInfo>> LinuxSeccompIsolatorProcess::prepare(
 
     if (seccomp.has_profile_name()) {
       profileName = seccomp.profile_name();
-      const auto path = path::join(flags.seccomp_config_dir.get(), profileName);
+      if (profileName.empty() || strings::startsWith(profileName, "/")) {
+        return Failure(
+            "Invalid Seccomp profile_name '" + profileName +
+            "': must be a relative path under --seccomp_config_dir");
+      }
+
+      const Result<std::string> canonicalConfigDir =
+        os::realpath(flags.seccomp_config_dir.get());
+      if (!canonicalConfigDir.isSome()) {
+        return Failure(
+            "Failed to resolve --seccomp_config_dir '" +
+            flags.seccomp_config_dir.get() + "'");
+      }
+
+      const auto candidatePath =
+        path::join(canonicalConfigDir.get(), profileName);
+      const Result<std::string> canonicalProfilePath =
+        os::realpath(candidatePath);
+      if (!canonicalProfilePath.isSome()) {
+        return Failure(
+            "Failed to resolve Seccomp profile '" + profileName +
+            "' under --seccomp_config_dir");
+      }
+
+      std::string dirPrefix = canonicalConfigDir.get();
+      if (!strings::endsWith(dirPrefix, "/")) {
+        dirPrefix += "/";
+      }
+      if (!strings::startsWith(canonicalProfilePath.get(), dirPrefix)) {
+        return Failure(
+            "Seccomp profile '" + profileName +
+            "' escapes --seccomp_config_dir");
+      }
 
       Try<ContainerSeccompProfile> customProfile =
-        medios::internal::seccomp::parseProfile(path);
+        medios::internal::seccomp::parseProfile(canonicalProfilePath.get());
 
       if (customProfile.isError()) {
         return Failure(customProfile.error());

@@ -780,17 +780,27 @@ static Future<MessageEvent*> parse(const Request& request)
       return ip;
     };
 
-    const net::IP peerIp = normalizeIp(request.client->ip);
     const net::IP claimedIp = normalizeIp(from->address.ip);
     const net::IP localIp = normalizeIp(__address__.ip);
-    const bool bothLoopback = peerIp.isLoopback() && claimedIp.isLoopback();
-    const bool localLoopback =
-      peerIp.isLoopback() && claimedIp == localIp;
-    if (claimedIp != peerIp && !bothLoopback && !localLoopback) {
+
+    Try<network::inet::Address> clientInetAddress =
+      network::convert<network::inet::Address>(request.client.get());
+
+    if (clientInetAddress.isSome()) {
+      const net::IP peerIp = normalizeIp(clientInetAddress->ip);
+      const bool bothLoopback = peerIp.isLoopback() && claimedIp.isLoopback();
+      const bool localLoopback =
+        peerIp.isLoopback() && claimedIp == localIp;
+      if (claimedIp != peerIp && !bothLoopback && !localLoopback) {
+        return Failure(
+            "Rejecting libprocess message with spoofed Libprocess-From IP: "
+            "message from '" + stringify(*from) +
+            "' was sent from mTLS peer IP '" + stringify(peerIp) + "'");
+      }
+    } else if (!claimedIp.isLoopback() && claimedIp != localIp) {
       return Failure(
-          "Rejecting libprocess message with spoofed Libprocess-From IP: "
-          "message from '" + stringify(*from) +
-          "' was sent from mTLS peer IP '" + stringify(peerIp) + "'");
+          "Rejecting libprocess message with spoofed Libprocess-From IP "
+          "over local socket: message claimed '" + stringify(*from) + "'");
     }
   }
 #endif // USE_SSL_SOCKET

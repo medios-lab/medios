@@ -326,7 +326,6 @@ TEST_F(ControllerSmokeTest, StartsAndServesVersion)
 }
 
 
-#ifndef USE_SSL_SOCKET
 TEST_F(ControllerSmokeTest, RefusesPlaintextFallbackWhenSslEnabledEnvIsSet)
 {
   int pipeFds[2];
@@ -386,12 +385,16 @@ TEST_F(ControllerSmokeTest, RefusesPlaintextFallbackWhenSslEnabledEnvIsSet)
   }
   logs += readAvailable(logFd);
 
-  ASSERT_TRUE(exited) << "Expected non-SSL build to fail closed:\n" << logs;
+  ASSERT_TRUE(exited) << "Expected unverified SSL startup to fail closed:\n" << logs;
   ASSERT_TRUE(WIFEXITED(status)) << logs;
   EXPECT_NE(0, WEXITSTATUS(status)) << logs;
+#ifdef USE_SSL_SOCKET
+  EXPECT_NE(string::npos, logs.find("requires peer verification on both sides"))
+    << logs;
+#else
   EXPECT_NE(string::npos, logs.find("refusing to fall back to plaintext"))
     << logs;
+#endif
 }
-#endif // USE_SSL_SOCKET
 
 } // namespace

@@ -137,7 +137,9 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DMEDIOS_BUILD_TESTS=ON
+            -DMEDIOS_BUILD_TESTS=ON \
+            -DMEDIOS_ENABLE_SSL=ON \
+            -DMEDIOS_ENABLE_SECCOMP_ISOLATOR=ON
 
       # Parallelism heuristic: one compile per core, capped at one per
       # 4 GB of RAM plus swap, because a single cc1plus was observed at
