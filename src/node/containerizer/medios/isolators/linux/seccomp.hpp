@@ -33,6 +33,10 @@ class LinuxSeccompIsolatorProcess : public MediosIsolatorProcess
 public:
   static Try<medios::node::Isolator*> create(const Flags& flags);
 
+  static Try<std::string> resolveProfilePath(
+      const std::string& configDir,
+      const std::string& profileName);
+
   bool supportsNesting() override;
   bool supportsStandalone() override;
 

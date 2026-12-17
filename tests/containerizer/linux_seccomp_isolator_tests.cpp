@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <stout/fs.hpp>
 #include <stout/gtest.hpp>
 #include <stout/path.hpp>
 #include <stout/stringify.hpp>
@@ -1217,6 +1218,74 @@ TEST_F(
       None());
 
   AWAIT_FAILED(launch);
+}
+
+
+// Verifies that container launch rejects Seccomp `profile_name` values that use
+// absolute paths, `../` traversal, or symlinks pointing outside
+// `--seccomp_config_dir`, while allowing profiles inside `--seccomp_config_dir`.
+TEST_F(
+    LinuxSeccompIsolatorTest,
+    ROOT_SECCOMP_LaunchWithProfileEscapingConfigDirFails)
+{
+  const string configDir = path::join(os::getcwd(), "seccomp-profiles");
+  const string outsideDir = path::join(os::getcwd(), "seccomp-outside");
+  ASSERT_SOME(os::mkdir(configDir));
+  ASSERT_SOME(os::mkdir(outsideDir));
+
+  const string insideFile = path::join(configDir, "allowed.json");
+  const string outsideFile = path::join(outsideDir, "outside.json");
+  const string symlinkFile = path::join(configDir, "escape.json");
+  ASSERT_SOME(os::write(insideFile, TEST_SECCOMP_PROFILE));
+  ASSERT_SOME(os::write(outsideFile, TEST_SECCOMP_PROFILE));
+  ASSERT_SOME(fs::symlink(outsideFile, symlinkFile));
+
+  node::Flags flags = CreateNodeFlags();
+  flags.seccomp_config_dir = configDir;
+  flags.seccomp_profile_name = "allowed.json";
+
+  Try<MediosContainerizer*> create =
+    MediosContainerizer::create(flags, false);
+  ASSERT_SOME(create);
+  Owned<MediosContainerizer> containerizer(create.get());
+
+  NodeState state;
+  state.id = NodeID();
+  AWAIT_READY(containerizer->recover(state));
+
+  auto launchWithProfile = [&](const string& profileName) {
+    ContainerID cid;
+    cid.set_value(id::UUID::random().toString());
+    Try<string> dir = environment->mkdtemp();
+    CHECK_SOME(dir);
+
+    auto cfg = createContainerConfig(
+        None(),
+        createExecutorInfo("executor", "exit 0", "cpus:1"),
+        dir.get());
+    ContainerInfo* ci = cfg.mutable_container_info();
+    ci->set_type(ContainerInfo::MEDIOS);
+    ci->mutable_linux_info()->mutable_seccomp()->set_profile_name(profileName);
+
+    return std::make_pair(
+        cid,
+        containerizer->launch(cid, cfg, map<string, string>(), None()));
+  };
+
+  // Absolute path, `../` traversal, and symlink escape must all fail.
+  AWAIT_FAILED(launchWithProfile(outsideFile).second);
+  AWAIT_FAILED(launchWithProfile("../seccomp-outside/outside.json").second);
+  AWAIT_FAILED(launchWithProfile("escape.json").second);
+
+  // Valid relative profile inside `--seccomp_config_dir` succeeds.
+  auto allowedLaunch = launchWithProfile("allowed.json");
+  AWAIT_ASSERT_EQ(Containerizer::LaunchResult::SUCCESS, allowedLaunch.second);
+  Future<Option<ContainerTermination>> wait =
+    containerizer->wait(allowedLaunch.first);
+  AWAIT_READY(wait);
+  ASSERT_SOME(wait.get());
+  ASSERT_TRUE(wait.get()->has_status());
+  EXPECT_WEXITSTATUS_EQ(0, wait.get()->status());
 }
 
 

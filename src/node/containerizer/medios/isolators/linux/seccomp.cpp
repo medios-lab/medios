@@ -68,11 +68,15 @@ Try<Isolator*> LinuxSeccompIsolatorProcess::create(const Flags& flags)
 
   // Parse default Seccomp profile.
   if (flags.seccomp_profile_name.isSome()) {
-    const auto path = path::join(
-        flags.seccomp_config_dir.get(), flags.seccomp_profile_name.get());
+    const Try<std::string> resolvedPath = resolveProfilePath(
+        flags.seccomp_config_dir.get(),
+        flags.seccomp_profile_name.get());
+    if (resolvedPath.isError()) {
+      return Error(resolvedPath.error());
+    }
 
     Try<ContainerSeccompProfile> profile =
-      medios::internal::seccomp::parseProfile(path);
+      medios::internal::seccomp::parseProfile(resolvedPath.get());
 
     if (profile.isError()) {
       return Error(profile.error());
@@ -83,6 +87,44 @@ Try<Isolator*> LinuxSeccompIsolatorProcess::create(const Flags& flags)
 
   return new MediosIsolator(Owned<MediosIsolatorProcess>(
       new LinuxSeccompIsolatorProcess(flags, defaultProfile)));
+}
+
+
+Try<std::string> LinuxSeccompIsolatorProcess::resolveProfilePath(
+    const std::string& configDir,
+    const std::string& profileName)
+{
+  if (profileName.empty() || strings::startsWith(profileName, "/")) {
+    return Error(
+        "Invalid Seccomp profile_name '" + profileName +
+        "': must be a relative path under --seccomp_config_dir");
+  }
+
+  const Result<std::string> canonicalConfigDir = os::realpath(configDir);
+  if (!canonicalConfigDir.isSome()) {
+    return Error(
+        "Failed to resolve --seccomp_config_dir '" + configDir + "'");
+  }
+
+  const auto candidatePath = path::join(canonicalConfigDir.get(), profileName);
+  const Result<std::string> canonicalProfilePath = os::realpath(candidatePath);
+  if (!canonicalProfilePath.isSome()) {
+    return Error(
+        "Failed to resolve Seccomp profile '" + profileName +
+        "' under --seccomp_config_dir");
+  }
+
+  std::string dirPrefix = canonicalConfigDir.get();
+  if (!strings::endsWith(dirPrefix, "/")) {
+    dirPrefix += "/";
+  }
+  if (!strings::startsWith(canonicalProfilePath.get(), dirPrefix)) {
+    return Error(
+        "Seccomp profile '" + profileName +
+        "' escapes --seccomp_config_dir");
+  }
+
+  return canonicalProfilePath.get();
 }
 
 
@@ -118,42 +160,14 @@ Future<Option<ContainerLaunchInfo>> LinuxSeccompIsolatorProcess::prepare(
 
     if (seccomp.has_profile_name()) {
       profileName = seccomp.profile_name();
-      if (profileName.empty() || strings::startsWith(profileName, "/")) {
-        return Failure(
-            "Invalid Seccomp profile_name '" + profileName +
-            "': must be a relative path under --seccomp_config_dir");
-      }
-
-      const Result<std::string> canonicalConfigDir =
-        os::realpath(flags.seccomp_config_dir.get());
-      if (!canonicalConfigDir.isSome()) {
-        return Failure(
-            "Failed to resolve --seccomp_config_dir '" +
-            flags.seccomp_config_dir.get() + "'");
-      }
-
-      const auto candidatePath =
-        path::join(canonicalConfigDir.get(), profileName);
-      const Result<std::string> canonicalProfilePath =
-        os::realpath(candidatePath);
-      if (!canonicalProfilePath.isSome()) {
-        return Failure(
-            "Failed to resolve Seccomp profile '" + profileName +
-            "' under --seccomp_config_dir");
-      }
-
-      std::string dirPrefix = canonicalConfigDir.get();
-      if (!strings::endsWith(dirPrefix, "/")) {
-        dirPrefix += "/";
-      }
-      if (!strings::startsWith(canonicalProfilePath.get(), dirPrefix)) {
-        return Failure(
-            "Seccomp profile '" + profileName +
-            "' escapes --seccomp_config_dir");
+      const Try<std::string> resolvedPath =
+        resolveProfilePath(flags.seccomp_config_dir.get(), profileName);
+      if (resolvedPath.isError()) {
+        return Failure(resolvedPath.error());
       }
 
       Try<ContainerSeccompProfile> customProfile =
-        medios::internal::seccomp::parseProfile(canonicalProfilePath.get());
+        medios::internal::seccomp::parseProfile(resolvedPath.get());
 
       if (customProfile.isError()) {
         return Failure(customProfile.error());
