@@ -18,6 +18,8 @@
 
 #ifndef __WINDOWS__
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif // __WINDOWS__
 
 #include <set>
@@ -662,24 +664,6 @@ int main(int argc, char** argv)
 
   spawn(new VersionProcess(), true);
 
-  if (flags.firewall_rules.isSome()) {
-    vector<Owned<FirewallRule>> rules;
-
-    const Firewall firewall = flags.firewall_rules.get();
-
-    if (firewall.has_disabled_endpoints()) {
-      hashset<string> paths;
-
-      foreach (const string& path, firewall.disabled_endpoints().paths()) {
-        paths.insert(path);
-      }
-
-      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
-    }
-
-    process::firewall::install(std::move(rules));
-  }
-
   // Initialize modules.
   if (flags.modules.isSome() && flags.modulesDir.isSome()) {
     EXIT(EXIT_FAILURE) <<
@@ -809,6 +793,16 @@ int main(int argc, char** argv)
   // than enumerating and destroying the first node's live containers as
   // orphans. `runtimeLockFd` stays open for the lifetime of `main()` and uses
   // `O_CLOEXEC` so child executors do not inherit the descriptor.
+  if (::geteuid() == 0) {
+    struct stat launcherStat;
+    if (::stat(flags.launcher_dir.c_str(), &launcherStat) == 0 &&
+        (launcherStat.st_mode & S_IWOTH) != 0) {
+      EXIT(EXIT_FAILURE)
+        << "Refusing to start medios-node as root with world-writable "
+        << "--launcher_dir '" << flags.launcher_dir << "'";
+    }
+  }
+
   Try<Nothing> runtimeDir = os::mkdir(flags.runtime_dir);
   if (runtimeDir.isError()) {
     EXIT(EXIT_FAILURE)
@@ -1008,6 +1002,27 @@ int main(int argc, char** argv)
       authorizer_);
 
   process::spawn(node);
+
+  // Initialize firewall rules after `VersionProcess`, `Files`, and `Node`
+  // are spawned so canonical actor paths resolve deterministically.
+  if (flags.firewall_rules.isSome()) {
+    vector<Owned<FirewallRule>> rules;
+
+    const Firewall firewall = flags.firewall_rules.get();
+
+    if (firewall.has_disabled_endpoints()) {
+      hashset<string> paths;
+
+      foreach (const string& path, firewall.disabled_endpoints().paths()) {
+        paths.insert(path);
+      }
+
+      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
+    }
+
+    process::firewall::install(std::move(rules));
+  }
+
   process::wait(node->self());
 
   delete node;

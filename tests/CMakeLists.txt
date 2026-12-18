@@ -143,7 +143,11 @@ add_executable(test_node
 # dependency, building this target alone yields a binary whose result
 # depends on what else happens to be in the tree.
 add_dependencies(test_node
-  test-helper medios-executor medios-fetcher medios-containerizer)
+  test-helper
+  medios-executor
+  medios-default-executor
+  medios-fetcher
+  medios-containerizer)
 target_link_libraries(test_node
   PRIVATE
     medios-test-helpers-impl
@@ -533,7 +537,11 @@ add_executable(test_posix_isolators
   containerizer/posix_rlimits_isolator_tests.cpp
   main.cpp
 )
-add_dependencies(test_posix_isolators test-helper)
+add_dependencies(test_posix_isolators
+  test-helper
+  medios-executor
+  medios-default-executor
+  medios-containerizer)
 target_link_libraries(test_posix_isolators
   PRIVATE
     medios-test-helpers-impl

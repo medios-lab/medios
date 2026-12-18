@@ -10,6 +10,12 @@
 
 #include "modules/gpu/checkpoint.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -17,8 +23,10 @@
 #include <stout/foreach.hpp>
 #include <stout/json.hpp>
 #include <stout/option.hpp>
+#include <stout/os/close.hpp>
 #include <stout/os/exists.hpp>
 #include <stout/os/rm.hpp>
+#include <stout/os/strerror.hpp>
 #include <stout/os/write.hpp>
 #include <stout/path.hpp>
 #include <stout/result.hpp>
@@ -38,6 +46,7 @@ namespace {
 // round-trips through JSON without losing the value that decides how much of
 // the resource was granted.
 const double CLAIM_BOUND = 9007199254740992.0;
+const off_t MAX_CHECKPOINT_BYTES = 64 * 1024;
 
 } // namespace {
 
@@ -52,6 +61,18 @@ Try<Nothing> writeAllocationCheckpoint(
     const string& containerDirectory,
     const AllocationCheckpoint& allocation)
 {
+  struct stat dirStat;
+  if (::lstat(containerDirectory.c_str(), &dirStat) != 0) {
+    return Error(
+        "Failed to stat checkpoint directory '" + containerDirectory + "': " +
+        os::strerror(errno));
+  }
+  if (!S_ISDIR(dirStat.st_mode)) {
+    return Error(
+        "Checkpoint directory '" + containerDirectory +
+        "' is not a real directory");
+  }
+
   JSON::Array devices;
   foreach (const string& uuid, allocation.deviceUuids) {
     devices.values.push_back(uuid);
@@ -64,12 +85,33 @@ Try<Nothing> writeAllocationCheckpoint(
   object.values["whole"] = allocation.whole;
 
   const string path = allocationCheckpointPath(containerDirectory);
+  const string tempPath = path + ".tmp";
 
-  Try<Nothing> written = os::write(path, stringify(object));
+  const int fd = ::open(
+      tempPath.c_str(),
+      O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+      S_IRUSR | S_IWUSR);
+  if (fd < 0) {
+    return Error(
+        "Failed to open temporary allocation checkpoint '" + tempPath + "': " +
+        os::strerror(errno));
+  }
+
+  Try<Nothing> written = os::write(fd, stringify(object));
+  os::close(fd);
   if (written.isError()) {
+    os::rm(tempPath);
     return Error(
         "Failed to write the allocation checkpoint '" + path + "': " +
         written.error());
+  }
+
+  if (::rename(tempPath.c_str(), path.c_str()) != 0) {
+    const string err = os::strerror(errno);
+    os::rm(tempPath);
+    return Error(
+        "Failed to atomically publish allocation checkpoint '" + path + "': " +
+        err);
   }
 
   return Nothing();
@@ -81,16 +123,68 @@ Try<Option<AllocationCheckpoint>> readAllocationCheckpoint(
 {
   const string path = allocationCheckpointPath(containerDirectory);
 
-  if (!os::exists(path)) {
-    return None();
+  const int fd = ::open(
+      path.c_str(),
+      O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ENOENT) {
+      return None();
+    }
+    return Error(
+        "Failed to open the allocation checkpoint '" + path + "': " +
+        os::strerror(errno));
   }
 
-  Try<string> contents = os::read(path);
-  if (contents.isError()) {
+  struct stat st;
+  if (::fstat(fd, &st) != 0) {
+    const string err = os::strerror(errno);
+    os::close(fd);
     return Error(
-        "Failed to read the allocation checkpoint '" + path + "': " +
-        contents.error());
+        "Failed to stat the allocation checkpoint '" + path + "': " + err);
   }
+
+  if (!S_ISREG(st.st_mode)) {
+    os::close(fd);
+    return Error(
+        "The allocation checkpoint '" + path + "' is not a regular file");
+  }
+
+  if (st.st_uid != ::geteuid()) {
+    os::close(fd);
+    return Error(
+        "The allocation checkpoint '" + path +
+        "' is not owned by the node daemon user");
+  }
+
+  if (st.st_size < 0 || st.st_size > MAX_CHECKPOINT_BYTES) {
+    os::close(fd);
+    return Error(
+        "The allocation checkpoint '" + path + "' exceeds maximum size");
+  }
+
+  string raw;
+  raw.resize(static_cast<size_t>(st.st_size));
+  size_t offset = 0;
+  while (offset < raw.size()) {
+    const ssize_t n = ::read(fd, &raw[offset], raw.size() - offset);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const string err = os::strerror(errno);
+      os::close(fd);
+      return Error(
+          "Failed to read the allocation checkpoint '" + path + "': " + err);
+    }
+    if (n == 0) {
+      raw.resize(offset);
+      break;
+    }
+    offset += static_cast<size_t>(n);
+  }
+  os::close(fd);
+
+  Try<string> contents = raw;
 
   Try<JSON::Object> json = JSON::parse<JSON::Object>(*contents);
   if (json.isError()) {
@@ -189,10 +283,16 @@ Try<Nothing> removeAllocationCheckpoint(const string& containerDirectory)
 {
   const string path = allocationCheckpointPath(containerDirectory);
 
-  if (!os::exists(path)) {
-    // cleanup() runs for every container prepare() saw, including ones this
-    // module declined; a container that never held a claim never wrote one.
-    return Nothing();
+  struct stat st;
+  if (::lstat(path.c_str(), &st) != 0) {
+    if (errno == ENOENT) {
+      // cleanup() runs for every container prepare() saw, including ones this
+      // module declined; a container that never held a claim never wrote one.
+      return Nothing();
+    }
+    return Error(
+        "Failed to stat the allocation checkpoint '" + path + "': " +
+        os::strerror(errno));
   }
 
   Try<Nothing> removed = os::rm(path);

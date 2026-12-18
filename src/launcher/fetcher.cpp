@@ -14,6 +14,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <sys/stat.h>
+
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -25,6 +31,7 @@
 #include <stout/net.hpp>
 #include <stout/option.hpp>
 #include <stout/os.hpp>
+#include <stout/os/realpath.hpp>
 #include <stout/path.hpp>
 #include <stout/protobuf.hpp>
 #include <stout/strings.hpp>
@@ -87,6 +94,231 @@ static string redactUri(const string& uri)
 }
 
 
+static uint16_t readLe16(const unsigned char* p)
+{
+  return static_cast<uint16_t>(p[0]) |
+         (static_cast<uint16_t>(p[1]) << 8);
+}
+
+
+static uint32_t readLe32(const unsigned char* p)
+{
+  return static_cast<uint32_t>(p[0]) |
+         (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+
+// Inspects a `.zip` archive's central directory before invoking `unzip` so
+// path-traversal members (`..`, leading `/`, `\`) and Unix symlink entries
+// (`S_IFLNK`, which `unzip` otherwise extracts and follows on subsequent
+// members to write outside the sandbox) are rejected before extraction.
+static Option<Error> validateZipArchiveEntries(const string& sourcePath)
+{
+  std::ifstream file(sourcePath, std::ios::binary | std::ios::ate);
+  if (!file.is_open()) {
+    return Error("Failed to open zip archive '" + sourcePath + "'");
+  }
+
+  const std::streamoff totalSize = file.tellg();
+  if (totalSize < 22) {
+    return Error("Invalid zip archive '" + sourcePath + "': file too small");
+  }
+
+  const std::streamoff searchLen =
+    std::min<std::streamoff>(totalSize, 22 + 65535);
+  std::vector<unsigned char> tail(static_cast<size_t>(searchLen));
+  file.seekg(totalSize - searchLen, std::ios::beg);
+  if (!file.read(reinterpret_cast<char*>(tail.data()), searchLen)) {
+    return Error("Failed to read zip archive footer from '" + sourcePath + "'");
+  }
+
+  ssize_t eocdPos = -1;
+  for (ssize_t i = static_cast<ssize_t>(tail.size()) - 22; i >= 0; --i) {
+    if (readLe32(&tail[static_cast<size_t>(i)]) == 0x06054b50U) {
+      eocdPos = i;
+      break;
+    }
+  }
+
+  if (eocdPos < 0) {
+    return Error(
+        "Invalid zip archive '" + sourcePath +
+        "': missing End of Central Directory record");
+  }
+
+  const unsigned char* eocd = &tail[static_cast<size_t>(eocdPos)];
+  const uint16_t entryCount = readLe16(eocd + 10);
+  const uint32_t cdSize = readLe32(eocd + 12);
+  const uint32_t cdOffset = readLe32(eocd + 16);
+
+  if (entryCount == 0xFFFFU || cdSize == 0xFFFFFFFFU ||
+      cdOffset == 0xFFFFFFFFU) {
+    return Error(
+        "Zip64 archives are not supported by fetcher zip validator for '" +
+        sourcePath + "'");
+  }
+
+  if (static_cast<uint64_t>(cdOffset) + static_cast<uint64_t>(cdSize) >
+      static_cast<uint64_t>(totalSize)) {
+    return Error(
+        "Corrupt central directory bounds in zip archive '" + sourcePath + "'");
+  }
+
+  std::vector<unsigned char> cd(cdSize);
+  file.seekg(static_cast<std::streamoff>(cdOffset), std::ios::beg);
+  if (cdSize > 0 &&
+      !file.read(reinterpret_cast<char*>(cd.data()), cdSize)) {
+    return Error(
+        "Failed to read central directory from zip archive '" +
+        sourcePath + "'");
+  }
+
+  size_t cursor = 0;
+  for (uint16_t idx = 0; idx < entryCount; ++idx) {
+    if (cursor + 46 > cd.size() ||
+        readLe32(&cd[cursor]) != 0x02014b50U) {
+      return Error(
+          "Corrupt central directory entry in zip archive '" +
+          sourcePath + "'");
+    }
+
+    const uint16_t versionMadeBy = readLe16(&cd[cursor + 4]);
+    const uint16_t nameLen = readLe16(&cd[cursor + 28]);
+    const uint16_t extraLen = readLe16(&cd[cursor + 30]);
+    const uint16_t commentLen = readLe16(&cd[cursor + 32]);
+    const uint32_t externalAttrs = readLe32(&cd[cursor + 38]);
+
+    if (cursor + 46 + static_cast<size_t>(nameLen) +
+          static_cast<size_t>(extraLen) + static_cast<size_t>(commentLen) >
+        cd.size()) {
+      return Error(
+          "Truncated central directory entry in zip archive '" +
+          sourcePath + "'");
+    }
+
+    const string entryName(
+        reinterpret_cast<const char*>(&cd[cursor + 46]),
+        nameLen);
+
+    if (entryName.find('\0') != string::npos ||
+        strings::startsWith(entryName, "/") ||
+        strings::contains(entryName, "\\")) {
+      return Error(
+          "Zip archive '" + sourcePath +
+          "' contains disallowed path '" + entryName + "'");
+    }
+
+    foreach (const string& segment, strings::tokenize(entryName, "/")) {
+      if (segment == "..") {
+        return Error(
+            "Zip archive '" + sourcePath +
+            "' contains path traversal entry '" + entryName + "'");
+      }
+    }
+
+    // Host OS 3 (Unix) stores POSIX mode bits in the upper 16 bits of
+    // external file attributes; also check unconditionally whenever the upper
+    // mode bits encode S_IFLNK (0120000).
+    const uint32_t unixMode = (externalAttrs >> 16) & 0xFFFFU;
+    const uint8_t hostOs = static_cast<uint8_t>((versionMadeBy >> 8) & 0xFFU);
+    if ((hostOs == 3 || unixMode != 0) &&
+        (unixMode & S_IFMT) == S_IFLNK) {
+      return Error(
+          "Zip archive '" + sourcePath +
+          "' contains symlink entry '" + entryName +
+          "', which is disallowed");
+    }
+
+    cursor += 46 + static_cast<size_t>(nameLen) +
+              static_cast<size_t>(extraLen) + static_cast<size_t>(commentLen);
+  }
+
+  return None();
+}
+
+
+// Verifies after archive extraction that no symlink inside
+// `destinationDirectory` points outside `destinationDirectory`.
+static Option<Error> verifyExtractedSymlinksConfined(
+    const string& destinationDirectory)
+{
+  const Result<string> canonicalRoot = os::realpath(destinationDirectory);
+  if (!canonicalRoot.isSome()) {
+    return Error(
+        "Failed to resolve destination directory '" +
+        destinationDirectory + "'");
+  }
+
+  const string rootPrefix =
+    strings::endsWith(canonicalRoot.get(), "/")
+      ? canonicalRoot.get()
+      : (canonicalRoot.get() + "/");
+
+  std::error_code ec;
+  for (std::filesystem::recursive_directory_iterator it(
+           canonicalRoot.get(),
+           std::filesystem::directory_options::none,
+           ec);
+       !ec && it != std::filesystem::recursive_directory_iterator();
+       it.increment(ec)) {
+    const std::filesystem::file_status status = it->symlink_status(ec);
+    if (ec) {
+      break;
+    }
+
+    if (!std::filesystem::is_symlink(status)) {
+      continue;
+    }
+
+    const std::filesystem::path linkPath = it->path();
+    const std::filesystem::path rawTarget =
+      std::filesystem::read_symlink(linkPath, ec);
+    if (ec) {
+      std::filesystem::remove(linkPath, ec);
+      return Error(
+          "Failed to inspect extracted symlink '" + linkPath.string() + "'");
+    }
+
+    if (rawTarget.is_absolute()) {
+      std::filesystem::remove(linkPath, ec);
+      return Error(
+          "Extracted archive contains absolute symlink '" +
+          linkPath.string() + "' -> '" + rawTarget.string() + "'");
+    }
+
+    const std::filesystem::path lexicallyResolved =
+      (linkPath.parent_path() / rawTarget).lexically_normal();
+    const string resolvedStr = lexicallyResolved.string();
+    if (resolvedStr != canonicalRoot.get() &&
+        !strings::startsWith(resolvedStr, rootPrefix)) {
+      std::filesystem::remove(linkPath, ec);
+      return Error(
+          "Extracted archive symlink '" + linkPath.string() +
+          "' escapes destination directory");
+    }
+
+    const Result<string> realTarget = os::realpath(linkPath.string());
+    if (realTarget.isSome() &&
+        realTarget.get() != canonicalRoot.get() &&
+        !strings::startsWith(realTarget.get(), rootPrefix)) {
+      std::filesystem::remove(linkPath, ec);
+      return Error(
+          "Extracted archive symlink '" + linkPath.string() +
+          "' resolves outside destination directory");
+    }
+  }
+
+  if (ec) {
+    return Error(
+        "Failed while verifying extracted archive contents: " + ec.message());
+  }
+
+  return None();
+}
+
+
 // Try to extract sourcePath into directory. If sourcePath is
 // recognized as an archive it will be extracted and true returned;
 // if not recognized then false will be returned. An Error is
@@ -113,8 +345,20 @@ static Try<bool> extract(
       strings::endsWith(sourcePath, ".tar.bz2") ||
       strings::endsWith(sourcePath, ".txz") ||
       strings::endsWith(sourcePath, ".tar.xz")) {
-    command = {"tar", "-C", destinationDirectory, "-xf", sourcePath};
+    command = {
+      "tar",
+      "-C",
+      destinationDirectory,
+      "--no-same-owner",
+      "--no-same-permissions",
+      "-xf",
+      sourcePath};
   } else if (strings::endsWith(sourcePath, ".zip")) {
+    Option<Error> zipError = validateZipArchiveEntries(sourcePath);
+    if (zipError.isSome()) {
+      return Error(
+          "Failed to extract '" + sourcePath + "': " + zipError->message);
+    }
     command = {"unzip", "-o", "-d", destinationDirectory, sourcePath};
   } else if (strings::endsWith(sourcePath, ".gz")) {
     // Unfortunately, libarchive can't extract bare files, so leave this to
@@ -153,6 +397,14 @@ static Try<bool> extract(
         "Failed to extract '" + sourcePath + "': '" +
         strings::join(" ", command) + "' failed: " +
         WSTRINGIFY(status));
+  }
+
+  Option<Error> confinementError =
+    verifyExtractedSymlinksConfined(destinationDirectory);
+  if (confinementError.isSome()) {
+    return Error(
+        "Failed to extract '" + sourcePath + "': " +
+        confinementError->message);
   }
 
   LOG(INFO) << "Extracted '" << sourcePath << "' into '"

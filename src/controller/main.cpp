@@ -241,25 +241,6 @@ int main(int argc, char** argv)
 
   spawn(new VersionProcess(), true);
 
-  // Initialize firewall rules.
-  if (flags.firewall_rules.isSome()) {
-    vector<Owned<FirewallRule>> rules;
-
-    const Firewall firewall = flags.firewall_rules.get();
-
-    if (firewall.has_disabled_endpoints()) {
-      hashset<string> paths;
-
-      foreach (const string& path, firewall.disabled_endpoints().paths()) {
-        paths.insert(path);
-      }
-
-      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
-    }
-
-    process::firewall::install(std::move(rules));
-  }
-
   // Initialize modules.
   if (flags.modules.isSome() && flags.modulesDir.isSome()) {
     EXIT(EXIT_FAILURE) <<
@@ -340,45 +321,6 @@ int main(int argc, char** argv)
 
   CHECK_NOTNULL(storage);
 
-  medios::state::State* state = new medios::state::State(storage);
-  Registrar* registrar =
-    new Registrar(flags, state, READONLY_HTTP_AUTHENTICATION_REALM);
-
-  ControllerContender* contender;
-  ControllerDetector* detector;
-
-  if (flags.etcd.isSome() &&
-      (flags.controller_contender.isSome() ||
-       flags.controller_detector.isSome())) {
-    EXIT(EXIT_FAILURE)
-      << "'--etcd' is mutually exclusive with"
-      << " '--controller_contender'/'--controller_detector'";
-  }
-
-  Try<ControllerContender*> contender_ = ControllerContender::create(
-      flags.etcd,
-      flags.controller_contender,
-      None());
-
-  if (contender_.isError()) {
-    EXIT(EXIT_FAILURE)
-      << "Failed to create a controller contender: " << contender_.error();
-  }
-
-  contender = contender_.get();
-
-  Try<ControllerDetector*> detector_ = ControllerDetector::create(
-      flags.etcd,
-      flags.controller_detector,
-      None());
-
-  if (detector_.isError()) {
-    EXIT(EXIT_FAILURE)
-      << "Failed to create a controller detector: " << detector_.error();
-  }
-
-  detector = detector_.get();
-
   Option<Authorizer*> authorizer_ = None();
 
   auto authorizerNames = strings::split(flags.authorizers, ",");
@@ -422,6 +364,48 @@ int main(int argc, char** argv)
     process::http::authorization::setCallbacks(
         medios::authorization::createAuthorizationCallbacks(authorizer_.get()));
   }
+
+  medios::state::State* state = new medios::state::State(storage);
+  Registrar* registrar = new Registrar(
+      flags,
+      state,
+      READONLY_HTTP_AUTHENTICATION_REALM,
+      authorizer_);
+
+  ControllerContender* contender;
+  ControllerDetector* detector;
+
+  if (flags.etcd.isSome() &&
+      (flags.controller_contender.isSome() ||
+       flags.controller_detector.isSome())) {
+    EXIT(EXIT_FAILURE)
+      << "'--etcd' is mutually exclusive with"
+      << " '--controller_contender'/'--controller_detector'";
+  }
+
+  Try<ControllerContender*> contender_ = ControllerContender::create(
+      flags.etcd,
+      flags.controller_contender,
+      None());
+
+  if (contender_.isError()) {
+    EXIT(EXIT_FAILURE)
+      << "Failed to create a controller contender: " << contender_.error();
+  }
+
+  contender = contender_.get();
+
+  Try<ControllerDetector*> detector_ = ControllerDetector::create(
+      flags.etcd,
+      flags.controller_detector,
+      None());
+
+  if (detector_.isError()) {
+    EXIT(EXIT_FAILURE)
+      << "Failed to create a controller detector: " << detector_.error();
+  }
+
+  detector = detector_.get();
 
   Files files(READONLY_HTTP_AUTHENTICATION_REALM, authorizer_);
 
@@ -481,6 +465,28 @@ int main(int argc, char** argv)
   }
 
   process::spawn(controller);
+
+  // Initialize firewall rules after built-in actors (`VersionProcess`,
+  // `Registrar`, `Files`, and `Controller`) are spawned so canonical actor
+  // paths resolve deterministically.
+  if (flags.firewall_rules.isSome()) {
+    vector<Owned<FirewallRule>> rules;
+
+    const Firewall firewall = flags.firewall_rules.get();
+
+    if (firewall.has_disabled_endpoints()) {
+      hashset<string> paths;
+
+      foreach (const string& path, firewall.disabled_endpoints().paths()) {
+        paths.insert(path);
+      }
+
+      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
+    }
+
+    process::firewall::install(std::move(rules));
+  }
+
   process::wait(controller->self());
 
   delete controller;

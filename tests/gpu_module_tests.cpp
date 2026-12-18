@@ -13,6 +13,9 @@
 #include <sys/mount.h>
 #endif // __linux__
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <map>
 #include <string>
 
@@ -1855,6 +1858,38 @@ TEST(GpuCheckpointTest, RemoveIsIdempotentAndMissingIsNotAnError)
   // Removing what is already gone is the cleanup() case for a container this
   // module never granted anything to, and must not be refused.
   ASSERT_SOME(medios::modules::gpu::removeAllocationCheckpoint(directory));
+}
+
+
+TEST(GpuCheckpointTest, RejectsSymlinkAndFifoCheckpointFiles)
+{
+  const std::string directory = scratchContainerDirectory();
+  const std::string targetFile = path::join(directory, "real.json");
+  ASSERT_SOME(os::write(
+      targetFile,
+      "{\"resource\": \"gpus\", \"claim\": 1.0, "
+      "\"device_uuids\": [\"GPU-a\"], \"whole\": true}"));
+
+  const std::string checkpointPath =
+    medios::modules::gpu::allocationCheckpointPath(directory);
+
+  // A symlink at `gpu_allocation.checkpoint` must be refused via O_NOFOLLOW.
+  ASSERT_EQ(0, ::symlink(targetFile.c_str(), checkpointPath.c_str()));
+  EXPECT_ERROR(medios::modules::gpu::readAllocationCheckpoint(directory));
+  ASSERT_SOME(os::rm(checkpointPath));
+
+  // A named pipe (FIFO) at `gpu_allocation.checkpoint` must fail immediately
+  // without blocking the node recovery thread.
+  ASSERT_EQ(0, ::mkfifo(checkpointPath.c_str(), S_IRUSR | S_IWUSR));
+  EXPECT_ERROR(medios::modules::gpu::readAllocationCheckpoint(directory));
+  ASSERT_SOME(os::rm(checkpointPath));
+
+  // Normal checkpoint writes use mode 0600 (`S_IRUSR | S_IWUSR`).
+  ASSERT_SOME(medios::modules::gpu::writeAllocationCheckpoint(
+      directory, AllocationCheckpoint{"gpus", 1.0, {"GPU-a"}, true}));
+  struct stat st;
+  ASSERT_EQ(0, ::lstat(checkpointPath.c_str(), &st));
+  EXPECT_EQ(static_cast<mode_t>(S_IRUSR | S_IWUSR), st.st_mode & 0777);
 }
 
 

@@ -302,6 +302,38 @@ TEST_F(ProvisionerDockerLocalStoreTest, MissingLayer)
 }
 
 
+TEST_F(ProvisionerDockerLocalStoreTest, RejectsPathTraversalLayerIdsInLocalTar)
+{
+  const string archivesDir = path::join(os::getcwd(), "bad_images");
+  const string imageDir = path::join(archivesDir, "evil");
+  ASSERT_SOME(os::mkdir(imageDir));
+
+  ASSERT_SOME(os::write(
+      path::join(imageDir, "repositories"),
+      "{\"evil\": {\"latest\": \"../../etc/pwn\"}}"));
+
+  const string cwd = os::getcwd();
+  ASSERT_SOME(os::chdir(imageDir));
+  ASSERT_SOME(os::tar(".", "../evil.tar"));
+  ASSERT_SOME(os::chdir(cwd));
+  ASSERT_SOME(os::rmdir(imageDir));
+
+  node::Flags flags;
+  flags.docker_registry = archivesDir;
+  flags.docker_store_dir = path::join(os::getcwd(), "evil_store");
+  flags.image_provisioner_backend = COPY_BACKEND;
+
+  Try<Owned<node::Store>> store = Store::create(flags);
+  ASSERT_SOME(store);
+
+  Image image;
+  image.set_type(Image::DOCKER);
+  image.mutable_docker()->set_name("evil");
+
+  AWAIT_FAILED(store.get()->get(image, COPY_BACKEND));
+}
+
+
 class MockPuller : public Puller
 {
 public:

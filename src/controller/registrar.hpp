@@ -19,6 +19,8 @@
 
 #include <medios/medios.hpp>
 
+#include <medios/authorizer/authorizer.hpp>
+
 #include <medios/state/state.hpp>
 
 #include <process/future.hpp>
@@ -90,7 +92,8 @@ class Registrar
 public:
   Registrar(const Flags& flags,
             medios::state::State* state,
-            const Option<std::string>& authenticationRealm = None());
+            const Option<std::string>& authenticationRealm = None(),
+            const Option<Authorizer*>& authorizer = None());
   virtual ~Registrar();
 
   // Recovers the Registry, persisting the new Controller information.

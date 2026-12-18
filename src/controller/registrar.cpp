@@ -41,6 +41,8 @@
 #include <stout/protobuf.hpp>
 #include <stout/stopwatch.hpp>
 
+#include "common/http.hpp"
+
 #include "controller/registrar.hpp"
 #include "controller/registry.hpp"
 
@@ -63,6 +65,7 @@ using process::Process;
 using process::Promise;
 using process::TLDR;
 
+using process::http::Forbidden;
 using process::http::OK;
 
 using process::http::authentication::Principal;
@@ -88,13 +91,15 @@ public:
   RegistrarProcess(
       const Flags& _flags,
       State* _state,
-      const Option<string>& _authenticationRealm)
+      const Option<string>& _authenticationRealm,
+      const Option<Authorizer*>& _authorizer)
     : ProcessBase(process::ID::generate("registrar")),
       metrics(*this),
       state(_state),
       updating(false),
       flags(_flags),
-      authenticationRealm(_authenticationRealm) {}
+      authenticationRealm(_authenticationRealm),
+      authorizer(_authorizer) {}
 
   ~RegistrarProcess() override {}
 
@@ -237,6 +242,7 @@ private:
   // The authentication realm, if any, into which this process'
   // endpoints will be installed.
   Option<string> authenticationRealm;
+  const Option<Authorizer*> authorizer;
 };
 
 
@@ -266,15 +272,26 @@ void fail(deque<Owned<RegistryOperation>>* operations, const string& message)
 
 Future<Response> RegistrarProcess::getRegistry(
     const Request& request,
-    const Option<Principal>&)
+    const Option<Principal>& principal)
 {
-  JSON::Object result;
+  return authorizeEndpoint(
+      "/registrar/registry",
+      request.method,
+      authorizer,
+      principal)
+    .then(defer(self(), [this, request](bool approved) -> Future<Response> {
+      if (!approved) {
+        return Forbidden();
+      }
 
-  if (registry.isSome()) {
-    result = JSON::protobuf(registry.get());
-  }
+      JSON::Object result;
 
-  return OK(result, request.url.query.get("jsonp"));
+      if (registry.isSome()) {
+        result = JSON::protobuf(registry.get());
+      }
+
+      return OK(result, request.url.query.get("jsonp"));
+    }));
 }
 
 
@@ -573,9 +590,11 @@ void RegistrarProcess::abort(const string& message)
 Registrar::Registrar(
     const Flags& flags,
     State* state,
-    const Option<string>& authenticationRealm)
+    const Option<string>& authenticationRealm,
+    const Option<Authorizer*>& authorizer)
 {
-  process = new RegistrarProcess(flags, state, authenticationRealm);
+  process =
+    new RegistrarProcess(flags, state, authenticationRealm, authorizer);
   spawn(process);
 }
 

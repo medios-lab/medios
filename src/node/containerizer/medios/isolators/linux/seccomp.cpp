@@ -175,6 +175,12 @@ Future<Option<ContainerLaunchInfo>> LinuxSeccompIsolatorProcess::prepare(
 
       profile = customProfile.get();
     } else if (unconfined) {
+      if (flags.disallow_seccomp_unconfined) {
+        return Failure(
+            "Seccomp 'unconfined' mode is disallowed on this node "
+            "(--disallow_seccomp_unconfined=true)");
+      }
+
       LOG(INFO) << "Seccomp is not applied to container " << containerId;
 
       return None();

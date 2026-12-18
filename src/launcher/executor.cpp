@@ -64,6 +64,7 @@
 #include "checks/health_checker.hpp"
 
 #include "common/http.hpp"
+#include "common/launcher_dir.hpp"
 #include "common/parse.hpp"
 #include "common/protobuf_utils.hpp"
 #include "common/status_utils.hpp"
@@ -2366,7 +2367,7 @@ public:
     add(&Flags::launcher_dir,
         "launcher_dir",
         "Directory path of Medios binaries.",
-        PKGLIBEXECDIR);
+        medios::internal::defaultLauncherDir(PKGLIBEXECDIR));
 
     add(&Flags::observer_allowed_prefix,
         "observer_allowed_prefix",

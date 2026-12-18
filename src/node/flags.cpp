@@ -28,6 +28,7 @@
 #include "common/domain_sockets.hpp"
 
 #include "common/http.hpp"
+#include "common/launcher_dir.hpp"
 #include "common/parse.hpp"
 #include "common/protobuf_utils.hpp"
 
@@ -273,7 +274,7 @@ medios::internal::node::Flags::Flags()
       "launcher_dir",
       "Directory path of Medios binaries. Medios looks for the containerizer\n"
       "and executor binary files under this directory.",
-      PKGLIBEXECDIR);
+      medios::internal::defaultLauncherDir(PKGLIBEXECDIR));
 
   add(&Flags::switch_user,
       "switch_user",
@@ -1099,6 +1100,13 @@ medios::internal::node::Flags::Flags()
       "Docker Seccomp profile format (e.g., "
       "https://github.com/moby/moby/blob/master/profiles/seccomp/default.json"
       ").");
+
+  add(&Flags::disallow_seccomp_unconfined,
+      "disallow_seccomp_unconfined",
+      "If set to `true`, containers are not permitted to opt out of Seccomp\n"
+      "filtering via `LinuxInfo.seccomp.unconfined = true` when the\n"
+      "`linux/seccomp` isolator is enabled.",
+      false);
 #endif
 
   add(&Flags::http_command_executor,

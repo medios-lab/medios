@@ -222,9 +222,19 @@ Try<process::Owned<Controller>> Controller::start(
   }
 
   // Instantiate some other controller dependencies.
+  const Option<Authorizer*> effectiveAuthorizer =
+    authorizer.isSome()
+      ? authorizer
+      : (controller->authorizer.get() != nullptr
+           ? Option<Authorizer*>(controller->authorizer.get())
+           : Option<Authorizer*>::none());
+
   controller->state.reset(new medios::state::State(controller->storage.get()));
   controller->registrar.reset(new MockRegistrar(
-      flags, controller->state.get(), controller::READONLY_HTTP_AUTHENTICATION_REALM));
+      flags,
+      controller->state.get(),
+      controller::READONLY_HTTP_AUTHENTICATION_REALM,
+      effectiveAuthorizer));
 
   if (nodeRemovalLimiter.isNone() && flags.node_removal_rate_limit.isSome()) {
     // Parse the flag value.

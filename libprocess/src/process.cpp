@@ -308,7 +308,13 @@ public:
   Route(const string& name,
         const Option<string>& help,
         const lambda::function<Future<Response>(const Request&)>& handler)
-    : process(name, help, handler)
+    : Route(name, None(), help, handler) {}
+
+  Route(const string& name,
+        const Option<string>& realm,
+        const Option<string>& help,
+        const lambda::function<Future<Response>(const Request&)>& handler)
+    : process(name, realm, help, handler)
   {
     spawn(process);
   }
@@ -325,16 +331,30 @@ private:
   public:
     RouteProcess(
         const string& name,
+        const Option<string>& _realm,
         const Option<string>& _help,
         const lambda::function<Future<Response>(const Request&)>& _handler)
       : ProcessBase(strings::remove(name, "/", strings::PREFIX)),
+        realm(_realm),
         help(_help),
         handler(_handler) {}
 
   protected:
     void initialize() override
     {
-      route("/", help, &RouteProcess::handle);
+      if (realm.isSome()) {
+        route(
+            "/",
+            realm.get(),
+            help,
+            [this](
+                const Request& request,
+                const Option<http::authentication::Principal>&) {
+              return handler(request);
+            });
+      } else {
+        route("/", help, &RouteProcess::handle);
+      }
     }
 
     Future<Response> handle(const Request& request)
@@ -342,6 +362,7 @@ private:
       return handler(request);
     }
 
+    const Option<string> realm;
     const Option<string> help;
     const lambda::function<Future<Response>(const Request&)> handler;
   };
@@ -1310,7 +1331,11 @@ bool initialize(
   lambda::function<Future<Response>(const Request&)> __processes__ =
     lambda::bind(&ProcessManager::__processes__, process_manager, lambda::_1);
 
-  processes_route = new Route("/__processes__", None(), __processes__);
+  processes_route = new Route(
+      "/__processes__",
+      readonlyAuthenticationRealm,
+      None(),
+      __processes__);
 
   VLOG(1) << "libprocess is initialized on " << address() << " with "
           << num_worker_threads << " worker threads";
@@ -3913,8 +3938,9 @@ Future<Response> ProcessBase::_consume(
         // Pass the "/" separator to avoid the windows "\" separator
         // getting implicitly used on windows (we don't want that to
         // happen for this http request path!)
-        const string callback_path =
-          path::join("/" + pid.id, name, os::POSIX_PATH_SEPARATOR);
+        const string callback_path = name.empty()
+          ? "/" + pid.id
+          : path::join("/" + pid.id, name, os::POSIX_PATH_SEPARATOR);
 
         synchronized (authorization_callbacks_mutex) {
           AuthorizationCallbacks* callbacks = authorization_callbacks.load();

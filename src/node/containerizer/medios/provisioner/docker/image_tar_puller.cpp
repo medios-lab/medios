@@ -91,6 +91,22 @@ private:
 };
 
 
+static bool isValidTarLayerId(const string& id)
+{
+  if (id.empty()) {
+    return false;
+  }
+
+  for (char c : id) {
+    if (!isxdigit(static_cast<unsigned char>(c))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+
 static Try<URI> parseUri(const string& uri)
 {
   if (strings::startsWith(uri, "/")) {
@@ -242,6 +258,12 @@ Future<Image> ImageTarPullerProcess::_pull(
     return Failure("Layer id '" + tag + "' is not found");
   }
 
+  if (!isValidTarLayerId(layerId->value)) {
+    return Failure(
+        "Invalid layer id '" + layerId->value +
+        "' in 'repositories' (expected hexadecimal layer identifier)");
+  }
+
   // Do a traverse to find all parent image layer ids. Here, we assume
   // that all the parent layers are part of the archive tar, thus are
   // already extracted under 'directory'.
@@ -308,6 +330,10 @@ Result<string> ImageTarPullerProcess::getParentLayerId(
   const string id = parentLayerId->as<JSON::String>().value;
   if (id == "") {
     return None();
+  } else if (!isValidTarLayerId(id)) {
+    return Error(
+        "Invalid 'parent' layer id '" + id +
+        "' in manifest from '" + path + "'");
   } else {
     return id;
   }

@@ -76,16 +76,10 @@ public:
 
   Option<http::Response> apply(
       const network::inet::Socket&,
-      const http::Request& request) override
-  {
-    if (paths.contains(request.url.path)) {
-      return http::Forbidden("Endpoint '" + request.url.path + "' is disabled");
-    }
-
-    return None();
-  }
+      const http::Request& request) override;
 
 private:
+  hashset<std::string> rawPaths;
   hashset<std::string> paths;
 };
 

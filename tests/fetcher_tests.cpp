@@ -14,8 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <set>
@@ -51,9 +53,11 @@
 #include "node/containerizer/fetcher.hpp"
 #include "node/flags.hpp"
 
+#include "uri/fetchers/copy.hpp"
 #include "uri/fetchers/curl.hpp"
 #include "uri/fetchers/docker.hpp"
 #include "uri/schemes/docker.hpp"
+#include "uri/schemes/file.hpp"
 #include "uri/schemes/http.hpp"
 #include "uri/utils.hpp"
 
@@ -1846,6 +1850,166 @@ TEST_F(FetcherTest, CurlFetcherPinsResolvedDnsAndValidatesRedirects)
         os::read(path::join(dir, "direct")));
     std::lock_guard<std::mutex> lock(countsMutex);
     EXPECT_EQ(1, lookupCounts["multi-failover.medios.test"]);
+  }
+}
+
+
+namespace {
+
+// Builds a single-entry minimal stored `.zip` archive in memory for testing
+// `medios-fetcher` central-directory validation.
+string buildSingleEntryZip(
+    const string& entryName,
+    const string& payload,
+    uint16_t unixMode)
+{
+  auto appendLe16 = [](string* out, uint16_t v) {
+    out->push_back(static_cast<char>(v & 0xFFU));
+    out->push_back(static_cast<char>((v >> 8) & 0xFFU));
+  };
+  auto appendLe32 = [](string* out, uint32_t v) {
+    out->push_back(static_cast<char>(v & 0xFFU));
+    out->push_back(static_cast<char>((v >> 8) & 0xFFU));
+    out->push_back(static_cast<char>((v >> 16) & 0xFFU));
+    out->push_back(static_cast<char>((v >> 24) & 0xFFU));
+  };
+
+  string zip;
+  // Local file header (0x04034b50).
+  appendLe32(&zip, 0x04034b50U);
+  appendLe16(&zip, 20); // version needed
+  appendLe16(&zip, 0);  // flags
+  appendLe16(&zip, 0);  // store (no compression)
+  appendLe16(&zip, 0);  // mod time
+  appendLe16(&zip, 0);  // mod date
+  appendLe32(&zip, 0);  // crc32 (validated after our pre-scan)
+  appendLe32(&zip, static_cast<uint32_t>(payload.size()));
+  appendLe32(&zip, static_cast<uint32_t>(payload.size()));
+  appendLe16(&zip, static_cast<uint16_t>(entryName.size()));
+  appendLe16(&zip, 0);
+  zip.append(entryName);
+  zip.append(payload);
+
+  const uint32_t cdOffset = static_cast<uint32_t>(zip.size());
+  // Central directory file header (0x02014b50).
+  appendLe32(&zip, 0x02014b50U);
+  appendLe16(&zip, (3U << 8) | 30U); // version made by Unix (3)
+  appendLe16(&zip, 20);              // version needed
+  appendLe16(&zip, 0);               // flags
+  appendLe16(&zip, 0);               // store
+  appendLe16(&zip, 0);               // mod time
+  appendLe16(&zip, 0);               // mod date
+  appendLe32(&zip, 0);               // crc32
+  appendLe32(&zip, static_cast<uint32_t>(payload.size()));
+  appendLe32(&zip, static_cast<uint32_t>(payload.size()));
+  appendLe16(&zip, static_cast<uint16_t>(entryName.size()));
+  appendLe16(&zip, 0); // extra len
+  appendLe16(&zip, 0); // comment len
+  appendLe16(&zip, 0); // disk start
+  appendLe16(&zip, 0); // internal attrs
+  appendLe32(&zip, static_cast<uint32_t>(unixMode) << 16);
+  appendLe32(&zip, 0); // local header offset
+  zip.append(entryName);
+
+  const uint32_t cdSize = static_cast<uint32_t>(zip.size()) - cdOffset;
+  // End of central directory (0x06054b50).
+  appendLe32(&zip, 0x06054b50U);
+  appendLe16(&zip, 0);
+  appendLe16(&zip, 0);
+  appendLe16(&zip, 1);
+  appendLe16(&zip, 1);
+  appendLe32(&zip, cdSize);
+  appendLe32(&zip, cdOffset);
+  appendLe16(&zip, 0);
+
+  return zip;
+}
+
+} // namespace {
+
+
+TEST_F(
+    FetcherTest,
+    RejectsZipSymlinkAndTraversalAndEscapingLocalSymlinkInDirectory)
+{
+  const string archivesDir = path::join(os::getcwd(), "zip-adversarial");
+  const string sandboxDir = path::join(os::getcwd(), "zip-sandbox");
+  ASSERT_SOME(os::mkdir(archivesDir));
+  ASSERT_SOME(os::mkdir(sandboxDir));
+
+  // 1. Zip entry containing `..` traversal is refused before extraction.
+  {
+    const string traversalZip = path::join(archivesDir, "traversal.zip");
+    ASSERT_SOME(os::write(
+        traversalZip,
+        buildSingleEntryZip("../escaped-zip.txt", "boom", S_IFREG | 0644)));
+
+    ContainerID containerId;
+    containerId.set_value(id::UUID::random().toString());
+    CommandInfo commandInfo;
+    CommandInfo::URI* uri = commandInfo.add_uris();
+    uri->set_value(::uri::from_path(traversalZip));
+    uri->set_extract(true);
+
+    Fetcher fetcher(CreateNodeFlags());
+    AWAIT_FAILED(
+        fetcher.fetch(containerId, commandInfo, sandboxDir, None()));
+    EXPECT_FALSE(os::exists(path::join(os::getcwd(), "escaped-zip.txt")));
+  }
+
+  // 2. Zip entry with Unix `S_IFLNK` mode (ZipSlip symlink primitive) is
+  //    refused before `unzip` runs.
+  {
+    const string symlinkZip = path::join(archivesDir, "symlink.zip");
+    ASSERT_SOME(os::write(
+        symlinkZip,
+        buildSingleEntryZip("escape_link", "/etc", S_IFLNK | 0777)));
+
+    ContainerID containerId;
+    containerId.set_value(id::UUID::random().toString());
+    CommandInfo commandInfo;
+    CommandInfo::URI* uri = commandInfo.add_uris();
+    uri->set_value(::uri::from_path(symlinkZip));
+    uri->set_extract(true);
+
+    Fetcher fetcher(CreateNodeFlags());
+    AWAIT_FAILED(
+        fetcher.fetch(containerId, commandInfo, sandboxDir, None()));
+    EXPECT_FALSE(os::exists(path::join(sandboxDir, "escape_link")));
+  }
+
+  // 3. `CopyFetcherPlugin` rejects copying a local directory inside
+  //    `--fetcher_allowed_local_uri_prefix` when a nested symlink inside it
+  //    points outside the allowed prefix.
+  {
+    const string allowedPrefix = path::join(os::getcwd(), "allowed-local");
+    const string bundleDir = path::join(allowedPrefix, "bundle");
+    const string outsideSecret = path::join(os::getcwd(), "outside-secret.txt");
+    ASSERT_SOME(os::mkdir(bundleDir));
+    ASSERT_SOME(os::write(outsideSecret, "top-secret"));
+    ASSERT_EQ(0, ::symlink(
+        outsideSecret.c_str(),
+        path::join(bundleDir, "nested-link").c_str()));
+
+    const Option<string> prevPrefix =
+      os::getenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX");
+    os::setenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX", allowedPrefix);
+
+    medios::uri::CopyFetcherPlugin::Flags copyFlags;
+    Try<Owned<medios::uri::Fetcher::Plugin>> copyPlugin =
+      medios::uri::CopyFetcherPlugin::create(copyFlags);
+    ASSERT_SOME(copyPlugin);
+
+    const string copyDest = path::join(os::getcwd(), "copy-dest");
+    Future<Nothing> copied =
+      copyPlugin.get()->fetch(medios::uri::file(bundleDir), copyDest);
+    AWAIT_FAILED(copied);
+
+    if (prevPrefix.isSome()) {
+      os::setenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX", prevPrefix.get());
+    } else {
+      os::unsetenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX");
+    }
   }
 }
 

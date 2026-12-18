@@ -50,6 +50,7 @@
 #include "checks/health_checker.hpp"
 
 #include "common/http.hpp"
+#include "common/launcher_dir.hpp"
 #include "common/protobuf_utils.hpp"
 #include "common/status_utils.hpp"
 
@@ -1676,7 +1677,7 @@ public:
     add(&Flags::launcher_dir,
         "launcher_dir",
         "Directory path of Medios binaries.",
-        PKGLIBEXECDIR);
+        medios::internal::defaultLauncherDir(PKGLIBEXECDIR));
   }
 
   string launcher_dir;
@@ -1806,7 +1807,6 @@ int main(int argc, char** argv)
   value = os::getenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
   if (value.isSome()) {
     authorizationHeader = "Bearer " + value.get();
-    os::eraseenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
   }
 
   Owned<medios::internal::DefaultExecutor> executor(
