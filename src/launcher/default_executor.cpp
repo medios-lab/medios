@@ -13,9 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <list>
+#include <map>
 #include <queue>
 #include <string>
 #include <vector>
@@ -148,7 +150,8 @@ public:
       const ::URL& _node,
       const string& _sandboxDirectory,
       const string& _launcherDirectory,
-      const Option<string>& _authorizationHeader)
+      const Option<string>& _authorizationHeader,
+      const std::map<string, string>& _executorEnvironment)
     : ProcessBase(process::ID::generate("default-executor")),
       state(DISCONNECTED),
       contentType(ContentType::PROTOBUF),
@@ -161,7 +164,8 @@ public:
       node(_node),
       sandboxDirectory(_sandboxDirectory),
       launcherDirectory(_launcherDirectory),
-      authorizationHeader(_authorizationHeader) {}
+      authorizationHeader(_authorizationHeader),
+      executorEnvironment(_executorEnvironment) {}
 
   ~DefaultExecutor() override = default;
 
@@ -328,7 +332,8 @@ protected:
 
             events.pop();
           }
-        })));
+        }),
+        executorEnvironment));
   }
 
   void doReliableRegistration()
@@ -1651,6 +1656,7 @@ private:
   const string sandboxDirectory;
   const string launcherDirectory;
   const Option<string> authorizationHeader;
+  const std::map<string, string> executorEnvironment;
 
   LinkedHashMap<id::UUID, Call::Update> unacknowledgedUpdates;
 
@@ -1794,8 +1800,6 @@ int main(int argc, char** argv)
 
   LOG(INFO) << "Using URL " << node << " for the streaming endpoint";
 
-  process::initialize();
-
   value = os::getenv("MEDIOS_SANDBOX");
   if (value.isNone()) {
     EXIT(EXIT_FAILURE)
@@ -1803,11 +1807,30 @@ int main(int argc, char** argv)
   }
   sandboxDirectory = value.get();
 
+  // Snapshot the startup environment before scrubbing and erasing the
+  // executor authentication token (and before libprocess spawns worker
+  // threads) so `medios::v1::executor::Medios` still authenticates while
+  // neither child processes nor same-UID `/proc/<pid>/environ` readers can
+  // recover the bearer token.
+  const std::map<string, string> executorEnvironment = os::environment();
+
   Option<string> authorizationHeader;
   value = os::getenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
   if (value.isSome()) {
     authorizationHeader = "Bearer " + value.get();
+
+    char* rawToken = ::getenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
+    if (rawToken != nullptr) {
+      volatile char* p = rawToken;
+      size_t len = std::strlen(rawToken);
+      while (len-- > 0) {
+        *p++ = '\0';
+      }
+    }
+    os::eraseenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
   }
+
+  process::initialize();
 
   Owned<medios::internal::DefaultExecutor> executor(
       new medios::internal::DefaultExecutor(
@@ -1816,7 +1839,8 @@ int main(int argc, char** argv)
           node,
           sandboxDirectory,
           flags.launcher_dir,
-          authorizationHeader));
+          authorizationHeader,
+          executorEnvironment));
 
   process::spawn(executor.get());
   process::wait(executor.get());

@@ -2011,6 +2011,94 @@ TEST_F(
       os::unsetenv("MEDIOS_FETCHER_ALLOWED_LOCAL_PREFIX");
     }
   }
+
+  // 4. Extracting a valid `.tar` archive into a sandbox that ALREADY contains
+  //    a daemon-created persistent-volume symlink pointing outside the sandbox
+  //    (e.g. `filesystem/posix` `PosixFilesystemIsolatorProcess::update`)
+  //    succeeds and preserves that pre-existing symlink, while an archive
+  //    whose entries attempt to traverse or overwrite that symlink is refused.
+  {
+    const string persistentVolumeDir =
+      path::join(os::getcwd(), "external-persistent-volume");
+    const string volumeSandbox =
+      path::join(os::getcwd(), "persistent-vol-sandbox");
+    const string tarBuildDir = path::join(os::getcwd(), "tar-build");
+    ASSERT_SOME(os::mkdir(persistentVolumeDir));
+    ASSERT_SOME(os::write(
+        path::join(persistentVolumeDir, "existing.txt"), "volume-data"));
+    ASSERT_SOME(os::mkdir(volumeSandbox));
+    ASSERT_SOME(os::mkdir(tarBuildDir));
+
+    const string volumeLink = path::join(volumeSandbox, "pvol");
+    ASSERT_EQ(0, ::symlink(persistentVolumeDir.c_str(), volumeLink.c_str()));
+
+    ASSERT_SOME(os::write(path::join(tarBuildDir, "app.txt"), "ordinary-file"));
+    const string validTar = path::join(archivesDir, "ordinary.tar");
+    ASSERT_SOME(os::shell(
+        "tar -C '" + tarBuildDir + "' -cf '" + validTar + "' app.txt 2>&1"));
+
+    ContainerID containerId;
+    containerId.set_value(id::UUID::random().toString());
+    CommandInfo commandInfo;
+    CommandInfo::URI* uri = commandInfo.add_uris();
+    uri->set_value(::uri::from_path(validTar));
+    uri->set_extract(true);
+
+    Fetcher fetcher(CreateNodeFlags());
+    AWAIT_READY(
+        fetcher.fetch(containerId, commandInfo, volumeSandbox, None()));
+
+    EXPECT_SOME_EQ(
+        "ordinary-file",
+        os::read(path::join(volumeSandbox, "app.txt")));
+    EXPECT_TRUE(os::stat::islink(volumeLink));
+    EXPECT_SOME_EQ(
+        "volume-data",
+        os::read(path::join(volumeLink, "existing.txt")));
+
+    // An archive that tries to write through `pvol/injected.txt` or contains
+    // its own escaping symlink is rejected without deleting `pvol` or writing
+    // into `persistentVolumeDir`.
+    ASSERT_SOME(os::mkdir(path::join(tarBuildDir, "pvol")));
+    ASSERT_SOME(os::write(
+        path::join(tarBuildDir, "pvol", "injected.txt"), "evil"));
+    const string collidingTar = path::join(archivesDir, "colliding.tar");
+    ASSERT_SOME(os::shell(
+        "tar -C '" + tarBuildDir + "' -cf '" + collidingTar + "' pvol 2>&1"));
+
+    ContainerID collideContainerId;
+    collideContainerId.set_value(id::UUID::random().toString());
+    CommandInfo collideCommand;
+    CommandInfo::URI* collideUri = collideCommand.add_uris();
+    collideUri->set_value(::uri::from_path(collidingTar));
+    collideUri->set_extract(true);
+
+    AWAIT_FAILED(fetcher.fetch(
+        collideContainerId, collideCommand, volumeSandbox, None()));
+    EXPECT_TRUE(os::stat::islink(volumeLink));
+    EXPECT_FALSE(
+        os::exists(path::join(persistentVolumeDir, "injected.txt")));
+
+    ASSERT_EQ(0, ::symlink(
+        "/etc/passwd",
+        path::join(tarBuildDir, "evil_link").c_str()));
+    const string escapingTar = path::join(archivesDir, "escaping.tar");
+    ASSERT_SOME(os::shell(
+        "tar -C '" + tarBuildDir + "' -cf '" + escapingTar +
+        "' evil_link 2>&1"));
+
+    ContainerID escapeContainerId;
+    escapeContainerId.set_value(id::UUID::random().toString());
+    CommandInfo escapeCommand;
+    CommandInfo::URI* escapeUri = escapeCommand.add_uris();
+    escapeUri->set_value(::uri::from_path(escapingTar));
+    escapeUri->set_extract(true);
+
+    AWAIT_FAILED(fetcher.fetch(
+        escapeContainerId, escapeCommand, volumeSandbox, None()));
+    EXPECT_FALSE(os::stat::islink(path::join(volumeSandbox, "evil_link")));
+    EXPECT_TRUE(os::stat::islink(volumeLink));
+  }
 }
 
 } // namespace tests {

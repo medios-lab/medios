@@ -239,16 +239,19 @@ static Option<Error> validateZipArchiveEntries(const string& sourcePath)
 }
 
 
-// Verifies after archive extraction that no symlink inside
-// `destinationDirectory` points outside `destinationDirectory`.
+// Verifies after archive extraction into an isolated staging directory that no
+// extracted symlink points outside `stagingDirectory`. Running this check on
+// `stagingDirectory` rather than the live sandbox preserves daemon-created
+// symlinks already placed in the sandbox (such as `filesystem/posix`
+// persistent-volume links).
 static Option<Error> verifyExtractedSymlinksConfined(
-    const string& destinationDirectory)
+    const string& stagingDirectory)
 {
-  const Result<string> canonicalRoot = os::realpath(destinationDirectory);
+  const Result<string> canonicalRoot = os::realpath(stagingDirectory);
   if (!canonicalRoot.isSome()) {
     return Error(
-        "Failed to resolve destination directory '" +
-        destinationDirectory + "'");
+        "Failed to resolve extraction directory '" +
+        stagingDirectory + "'");
   }
 
   const string rootPrefix =
@@ -299,6 +302,21 @@ static Option<Error> verifyExtractedSymlinksConfined(
           "' escapes destination directory");
     }
 
+    const std::filesystem::path weaklyResolved =
+      std::filesystem::weakly_canonical(linkPath, ec);
+    if (ec) {
+      ec.clear();
+    } else {
+      const string weakStr = weaklyResolved.string();
+      if (weakStr != canonicalRoot.get() &&
+          !strings::startsWith(weakStr, rootPrefix)) {
+        std::filesystem::remove(linkPath, ec);
+        return Error(
+            "Extracted archive symlink '" + linkPath.string() +
+            "' resolves outside destination directory");
+      }
+    }
+
     const Result<string> realTarget = os::realpath(linkPath.string());
     if (realTarget.isSome() &&
         realTarget.get() != canonicalRoot.get() &&
@@ -319,6 +337,115 @@ static Option<Error> verifyExtractedSymlinksConfined(
 }
 
 
+// Moves verified archive entries from `stagingDir` into `destinationDir`
+// without traversing or deleting pre-existing symlinks in `destinationDir`.
+static Option<Error> mergeExtractedTree(
+    const std::filesystem::path& stagingDir,
+    const std::filesystem::path& destinationDir)
+{
+  std::error_code ec;
+  vector<std::filesystem::path> entries;
+  for (std::filesystem::directory_iterator it(stagingDir, ec);
+       !ec && it != std::filesystem::directory_iterator();
+       it.increment(ec)) {
+    entries.push_back(it->path());
+  }
+
+  if (ec) {
+    return Error(
+        "Failed to enumerate staged archive directory '" +
+        stagingDir.string() + "': " + ec.message());
+  }
+
+  foreach (const std::filesystem::path& srcPath, entries) {
+    const std::filesystem::path dstPath =
+      destinationDir / srcPath.filename();
+
+    const std::filesystem::file_status srcStatus =
+      std::filesystem::symlink_status(srcPath, ec);
+    if (ec) {
+      return Error(
+          "Failed to stat staged archive entry '" +
+          srcPath.string() + "': " + ec.message());
+    }
+
+    const std::filesystem::file_status dstStatus =
+      std::filesystem::symlink_status(dstPath, ec);
+    if (dstStatus.type() == std::filesystem::file_type::not_found) {
+      ec.clear();
+
+      const bool restoreDirPerms =
+        std::filesystem::is_directory(srcStatus) &&
+        (srcStatus.permissions() & std::filesystem::perms::owner_write) ==
+          std::filesystem::perms::none;
+      if (restoreDirPerms) {
+        std::filesystem::permissions(
+            srcPath,
+            std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::add,
+            ec);
+        ec.clear();
+      }
+
+      std::filesystem::rename(srcPath, dstPath, ec);
+      if (ec) {
+        return Error(
+            "Failed to move extracted entry to '" +
+            dstPath.string() + "': " + ec.message());
+      }
+
+      if (restoreDirPerms) {
+        std::filesystem::permissions(
+            dstPath,
+            srcStatus.permissions(),
+            std::filesystem::perm_options::replace,
+            ec);
+        ec.clear();
+      }
+      continue;
+    }
+
+    if (ec) {
+      return Error(
+          "Failed to stat destination entry '" +
+          dstPath.string() + "': " + ec.message());
+    }
+
+    if (std::filesystem::is_symlink(dstStatus)) {
+      return Error(
+          "Refusing to overwrite or traverse pre-existing symlink '" +
+          dstPath.string() + "' during archive extraction");
+    }
+
+    if (std::filesystem::is_directory(srcStatus) &&
+        std::filesystem::is_directory(dstStatus)) {
+      Option<Error> nested = mergeExtractedTree(srcPath, dstPath);
+      if (nested.isSome()) {
+        return nested;
+      }
+      continue;
+    }
+
+    if (!std::filesystem::is_directory(srcStatus) &&
+        !std::filesystem::is_directory(dstStatus)) {
+      std::filesystem::rename(srcPath, dstPath, ec);
+      if (ec) {
+        return Error(
+            "Failed to replace destination file '" +
+            dstPath.string() + "': " + ec.message());
+      }
+      continue;
+    }
+
+    return Error(
+        "Extracted archive entry conflicts with existing entry type at '" +
+        dstPath.string() + "'");
+  }
+
+  return None();
+}
+
+
 // Try to extract sourcePath into directory. If sourcePath is
 // recognized as an archive it will be extracted and true returned;
 // if not recognized then false will be returned. An Error is
@@ -327,51 +454,106 @@ static Try<bool> extract(
     const string& sourcePath,
     const string& destinationDirectory)
 {
+  const bool isTar =
+    strings::endsWith(sourcePath, ".tar") ||
+    strings::endsWith(sourcePath, ".tgz") ||
+    strings::endsWith(sourcePath, ".tar.gz") ||
+    strings::endsWith(sourcePath, ".tbz2") ||
+    strings::endsWith(sourcePath, ".tar.bz2") ||
+    strings::endsWith(sourcePath, ".txz") ||
+    strings::endsWith(sourcePath, ".tar.xz");
+  const bool isZip = strings::endsWith(sourcePath, ".zip");
+  const bool isGz = !isTar && strings::endsWith(sourcePath, ".gz");
+
+  if (!isTar && !isZip && !isGz) {
+    return false;
+  }
+
+  if (isZip) {
+    Option<Error> zipError = validateZipArchiveEntries(sourcePath);
+    if (zipError.isSome()) {
+      return Error(
+          "Failed to extract '" + sourcePath + "': " + zipError->message);
+    }
+  }
+
+  string gzFilename;
+  if (isGz) {
+    string pathWithoutExtension = sourcePath.substr(0, sourcePath.length() - 3);
+    gzFilename = Path(pathWithoutExtension).basename();
+    if (gzFilename.empty() || gzFilename == "." || gzFilename == "..") {
+      return Error(
+          "Failed to extract '" + sourcePath +
+          "': invalid output filename '" + gzFilename + "'");
+    }
+  }
+
+  Try<string> stagingDir = os::mkdtemp(
+      path::join(destinationDirectory, ".medios-extract-XXXXXX"));
+  if (stagingDir.isError()) {
+    return Error(
+        "Failed to create staging directory in '" + destinationDirectory +
+        "': " + stagingDir.error());
+  }
+
+  struct StagingCleanup
+  {
+    string dir;
+    ~StagingCleanup()
+    {
+      if (dir.empty()) {
+        return;
+      }
+      std::error_code ec;
+      for (std::filesystem::recursive_directory_iterator it(
+               dir,
+               std::filesystem::directory_options::none,
+               ec);
+           !ec && it != std::filesystem::recursive_directory_iterator();
+           it.increment(ec)) {
+        const std::filesystem::file_status st = it->symlink_status(ec);
+        if (!ec && std::filesystem::is_directory(st)) {
+          std::filesystem::permissions(
+              it->path(),
+              std::filesystem::perms::owner_all,
+              std::filesystem::perm_options::add,
+              ec);
+        }
+        ec.clear();
+      }
+      os::rmdir(dir);
+    }
+  } stagingCleanup{stagingDir.get()};
 
   Option<Subprocess::IO> in = None();
   Option<Subprocess::IO> out = None();
   vector<string> command;
 
   // Extract any .tar (including compressed variants) or zip files by
-  // shelling out, rather than depending on libarchive. `tar` auto-detects
-  // gzip/bzip2/xz compression from the file contents. Without `-P`, both
-  // GNU tar and bsdtar strip a leading `/` and skip any member whose name
-  // contains `..`, so an archive can't write outside the destination (#398).
-  // GNU tar has no `--no-absolute-names` option and exits 64 on it (#683).
-  if (strings::endsWith(sourcePath, ".tar") ||
-      strings::endsWith(sourcePath, ".tgz") ||
-      strings::endsWith(sourcePath, ".tar.gz") ||
-      strings::endsWith(sourcePath, ".tbz2") ||
-      strings::endsWith(sourcePath, ".tar.bz2") ||
-      strings::endsWith(sourcePath, ".txz") ||
-      strings::endsWith(sourcePath, ".tar.xz")) {
+  // shelling out into an empty staging directory first, rather than depending
+  // on libarchive or extracting directly over pre-existing sandbox symlinks.
+  // `tar` auto-detects gzip/bzip2/xz compression from the file contents.
+  // Without `-P`, both GNU tar and bsdtar strip a leading `/` and skip any
+  // member whose name contains `..`, so an archive can't write outside the
+  // staging directory (#398). GNU tar has no `--no-absolute-names` option and
+  // exits 64 on it (#683).
+  if (isTar) {
     command = {
       "tar",
       "-C",
-      destinationDirectory,
+      stagingDir.get(),
       "--no-same-owner",
       "--no-same-permissions",
       "-xf",
       sourcePath};
-  } else if (strings::endsWith(sourcePath, ".zip")) {
-    Option<Error> zipError = validateZipArchiveEntries(sourcePath);
-    if (zipError.isSome()) {
-      return Error(
-          "Failed to extract '" + sourcePath + "': " + zipError->message);
-    }
-    command = {"unzip", "-o", "-d", destinationDirectory, sourcePath};
-  } else if (strings::endsWith(sourcePath, ".gz")) {
+  } else if (isZip) {
+    command = {"unzip", "-o", "-d", stagingDir.get(), sourcePath};
+  } else {
     // Unfortunately, libarchive can't extract bare files, so leave this to
     // the 'gunzip' program, if it exists.
-    string pathWithoutExtension = sourcePath.substr(0, sourcePath.length() - 3);
-    string filename = Path(pathWithoutExtension).basename();
-    string destinationPath = path::join(destinationDirectory, filename);
-
     command = {"gunzip", "-d", "-c"};
     in = Subprocess::PATH(sourcePath);
-    out = Subprocess::PATH(destinationPath);
-  } else {
-    return false;
+    out = Subprocess::PATH(path::join(stagingDir.get(), gzFilename));
   }
 
   CHECK_GT(command.size(), 0u);
@@ -400,11 +582,19 @@ static Try<bool> extract(
   }
 
   Option<Error> confinementError =
-    verifyExtractedSymlinksConfined(destinationDirectory);
+    verifyExtractedSymlinksConfined(stagingDir.get());
   if (confinementError.isSome()) {
     return Error(
         "Failed to extract '" + sourcePath + "': " +
         confinementError->message);
+  }
+
+  Option<Error> mergeError =
+    mergeExtractedTree(stagingDir.get(), destinationDirectory);
+  if (mergeError.isSome()) {
+    return Error(
+        "Failed to extract '" + sourcePath + "': " +
+        mergeError->message);
   }
 
   LOG(INFO) << "Extracted '" << sourcePath << "' into '"

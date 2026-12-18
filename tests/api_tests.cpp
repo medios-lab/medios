@@ -21,6 +21,8 @@
 
 #include <medios/http.hpp>
 
+#include <medios/authentication/http/basic_authenticator_factory.hpp>
+
 #include <medios/v1/medios.hpp>
 #include <medios/v1/resources.hpp>
 #include <medios/v1/resource_provider.hpp>
@@ -9584,7 +9586,33 @@ TEST_F(
   ASSERT_SOME(node);
 
   // 1. `/__processes__` requires readonly authentication and GET_ENDPOINT ACL.
+  //    In `medios-tests`, `tests/main.cpp` binds libprocess built-in endpoints
+  //    to `tests::READONLY_HTTP_AUTHENTICATION_REALM`, so register the Basic
+  //    authenticator on that realm for the duration of this check.
   {
+    Credentials readonlyCredentials;
+    readonlyCredentials.add_credentials()->CopyFrom(DEFAULT_CREDENTIAL);
+    readonlyCredentials.add_credentials()->CopyFrom(DEFAULT_CREDENTIAL_2);
+
+    Try<http::authentication::Authenticator*> authenticator =
+      medios::http::authentication::BasicAuthenticatorFactory::create(
+          READONLY_HTTP_AUTHENTICATION_REALM, readonlyCredentials);
+    ASSERT_SOME(authenticator);
+
+    AWAIT_READY(http::authentication::setAuthenticator(
+        READONLY_HTTP_AUTHENTICATION_REALM,
+        Owned<http::authentication::Authenticator>(authenticator.get())));
+
+    struct RealmCleanup
+    {
+      ~RealmCleanup()
+      {
+        http::authentication::unsetAuthenticator(
+            READONLY_HTTP_AUTHENTICATION_REALM)
+          .await();
+      }
+    } realmCleanup;
+
     http::URL url(
         "http",
         process::address().ip,

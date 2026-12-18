@@ -220,9 +220,10 @@ bool LinuxLauncher::available()
 {
   bool available = false;
 
-  // Check if cgroups v2 is available.
+  // Check if cgroups v2 is available and writable as root.
   Try<bool> mounted = cgroups2::mounted();
-  available |= mounted.isSome() && *mounted;
+  available |=
+    ::geteuid() == 0 && mounted.isSome() && *mounted && cgroups2::writable();
 
   // Check if cgroups v1 is available.
   // Make sure:
