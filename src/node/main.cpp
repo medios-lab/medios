@@ -75,6 +75,7 @@
 #include "common/domain_sockets.hpp"
 
 #include "common/http.hpp"
+#include "common/launcher_dir.hpp"
 
 #include "hook/manager.hpp"
 
