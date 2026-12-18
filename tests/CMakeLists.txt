@@ -692,7 +692,14 @@ add_executable(test_hello_world
   e2e/test_hello_world.cpp
   e2e/cluster_harness.cpp
 )
-add_dependencies(test_hello_world medios-controller medios-node medios-execute)
+add_dependencies(test_hello_world
+  medios-controller
+  medios-node
+  medios-execute
+  medios-executor
+  medios-fetcher
+  medios-containerizer
+)
 target_include_directories(test_hello_world
   PRIVATE ${CMAKE_BINARY_DIR}/include
 )
@@ -701,6 +708,9 @@ target_compile_definitions(test_hello_world
     MEDIOS_CONTROLLER_BINARY="$<TARGET_FILE:medios-controller>"
     MEDIOS_NODE_BINARY="$<TARGET_FILE:medios-node>"
     MEDIOS_EXECUTE_BINARY="$<TARGET_FILE:medios-execute>"
+    MEDIOS_EXECUTOR_BINARY="$<TARGET_FILE:medios-executor>"
+    MEDIOS_FETCHER_BINARY="$<TARGET_FILE:medios-fetcher>"
+    MEDIOS_CONTAINERIZER_BINARY="$<TARGET_FILE:medios-containerizer>"
 )
 target_link_libraries(test_hello_world PRIVATE GTest::gtest_main)
 set_target_properties(test_hello_world PROPERTIES

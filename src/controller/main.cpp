@@ -239,6 +239,28 @@ int main(int argc, char** argv)
                        << "`main()` was not the function's first invocation";
   }
 
+  // Install configured firewall rules immediately after `process::initialize()`
+  // so built-in libprocess endpoints are protected during startup work;
+  // `DisabledEndpointsFirewallRule` resolves actor aliases dynamically as
+  // `Files` and `Controller` spawn.
+  if (flags.firewall_rules.isSome()) {
+    vector<Owned<FirewallRule>> rules;
+
+    const Firewall firewall = flags.firewall_rules.get();
+
+    if (firewall.has_disabled_endpoints()) {
+      hashset<string> paths;
+
+      foreach (const string& path, firewall.disabled_endpoints().paths()) {
+        paths.insert(path);
+      }
+
+      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
+    }
+
+    process::firewall::install(std::move(rules));
+  }
+
   spawn(new VersionProcess(), true);
 
   // Initialize modules.
@@ -465,27 +487,6 @@ int main(int argc, char** argv)
   }
 
   process::spawn(controller);
-
-  // Initialize firewall rules after built-in actors (`VersionProcess`,
-  // `Registrar`, `Files`, and `Controller`) are spawned so canonical actor
-  // paths resolve deterministically.
-  if (flags.firewall_rules.isSome()) {
-    vector<Owned<FirewallRule>> rules;
-
-    const Firewall firewall = flags.firewall_rules.get();
-
-    if (firewall.has_disabled_endpoints()) {
-      hashset<string> paths;
-
-      foreach (const string& path, firewall.disabled_endpoints().paths()) {
-        paths.insert(path);
-      }
-
-      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
-    }
-
-    process::firewall::install(std::move(rules));
-  }
 
   process::wait(controller->self());
 

@@ -84,6 +84,21 @@ Try<Nothing> removeAllocationCheckpoint(const std::string& containerDirectory);
 Try<bool> hasDaemonOwnedLegacyCheckpoint(
     const std::string& legacySandboxDirectory);
 
+
+// Derives a fixed-width 64-character lowercase SHA-256 hex directory key from a
+// serialized `ContainerID` protobuf so arbitrarily long or nested container IDs
+// (up to 242 characters per segment) never exceed filesystem `NAME_MAX` (255).
+std::string containerCheckpointKeyHex(const std::string& serializedContainerId);
+
+
+// Resolves the root directory used to store per-container GPU allocation
+// checkpoints. Prefers an explicit `checkpoint_dir` module parameter, then a
+// non-world-writable `/var/run` or `/run` directory (when running as root),
+// then a private `0700` `XDG_RUNTIME_DIR` or non-group/world-writable `HOME`
+// owned by the daemon UID, and refuses shared temporary storage (`/tmp`).
+Try<std::string> resolveGpuCheckpointRoot(
+    const Option<std::string>& explicitCheckpointDir);
+
 } // namespace gpu {
 } // namespace modules {
 } // namespace medios {

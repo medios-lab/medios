@@ -662,6 +662,28 @@ int main(int argc, char** argv)
                        << "`main()` was not the function's first invocation";
   }
 
+  // Install configured firewall rules immediately after `process::initialize()`
+  // so built-in libprocess endpoints are protected throughout startup work;
+  // `DisabledEndpointsFirewallRule` resolves actor aliases dynamically as
+  // `Files` and `Node` spawn.
+  if (flags.firewall_rules.isSome()) {
+    vector<Owned<FirewallRule>> rules;
+
+    const Firewall firewall = flags.firewall_rules.get();
+
+    if (firewall.has_disabled_endpoints()) {
+      hashset<string> paths;
+
+      foreach (const string& path, firewall.disabled_endpoints().paths()) {
+        paths.insert(path);
+      }
+
+      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
+    }
+
+    process::firewall::install(std::move(rules));
+  }
+
   spawn(new VersionProcess(), true);
 
   // Initialize modules.
@@ -793,14 +815,12 @@ int main(int argc, char** argv)
   // than enumerating and destroying the first node's live containers as
   // orphans. `runtimeLockFd` stays open for the lifetime of `main()` and uses
   // `O_CLOEXEC` so child executors do not inherit the descriptor.
-  if (::geteuid() == 0) {
-    struct stat launcherStat;
-    if (::stat(flags.launcher_dir.c_str(), &launcherStat) == 0 &&
-        (launcherStat.st_mode & S_IWOTH) != 0) {
-      EXIT(EXIT_FAILURE)
-        << "Refusing to start medios-node as root with world-writable "
-        << "--launcher_dir '" << flags.launcher_dir << "'";
-    }
+  const Option<Error> launcherDirError =
+    medios::internal::validateLauncherDirForDaemon(
+        flags.launcher_dir,
+        ::geteuid());
+  if (launcherDirError.isSome()) {
+    EXIT(EXIT_FAILURE) << launcherDirError->message;
   }
 
   Try<Nothing> runtimeDir = os::mkdir(flags.runtime_dir);
@@ -1002,26 +1022,6 @@ int main(int argc, char** argv)
       authorizer_);
 
   process::spawn(node);
-
-  // Initialize firewall rules after `VersionProcess`, `Files`, and `Node`
-  // are spawned so canonical actor paths resolve deterministically.
-  if (flags.firewall_rules.isSome()) {
-    vector<Owned<FirewallRule>> rules;
-
-    const Firewall firewall = flags.firewall_rules.get();
-
-    if (firewall.has_disabled_endpoints()) {
-      hashset<string> paths;
-
-      foreach (const string& path, firewall.disabled_endpoints().paths()) {
-        paths.insert(path);
-      }
-
-      rules.emplace_back(new DisabledEndpointsFirewallRule(paths));
-    }
-
-    process::firewall::install(std::move(rules));
-  }
 
   process::wait(node->self());
 

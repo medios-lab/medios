@@ -107,32 +107,6 @@ constexpr char ASSIGN_MODULE[] = "com_medioslab_medios_gpu_assign";
 constexpr char DEVICES_MODULE[] = "com_medioslab_medios_gpu_devices";
 
 #ifdef __linux__
-static std::string hexEncodeBytes(const std::string& bytes)
-{
-  static const char HEX[] = "0123456789abcdef";
-  std::string out;
-  out.reserve(bytes.size() * 2);
-  for (unsigned char c : bytes) {
-    out.push_back(HEX[(c >> 4) & 0x0f]);
-    out.push_back(HEX[c & 0x0f]);
-  }
-  return out;
-}
-
-
-static std::string defaultGpuCheckpointRoot()
-{
-  const std::string varRun("/var/run");
-  Try<bool> writable = os::access(varRun, R_OK | W_OK);
-  if (writable.isSome() && writable.get()) {
-    return path::join(varRun, "medios", "gpu-checkpoints");
-  }
-  return path::join(
-      os::temp(),
-      "medios-gpu-checkpoints-" + stringify(::geteuid()));
-}
-
-
 static Try<std::string> ensurePrivateCheckpointDir(
     const std::string& checkpointRoot,
     const ContainerID& containerId)
@@ -163,7 +137,8 @@ static Try<std::string> ensurePrivateCheckpointDir(
 
   const std::string containerDir = path::join(
       checkpointRoot,
-      hexEncodeBytes(containerId.SerializeAsString()));
+      medios::modules::gpu::containerCheckpointKeyHex(
+          containerId.SerializeAsString()));
 
   Try<Nothing> created = os::mkdir(containerDir);
   if (created.isError()) {
@@ -189,7 +164,8 @@ static std::string containerCheckpointDirPath(
 {
   return path::join(
       checkpointRoot,
-      hexEncodeBytes(containerId.SerializeAsString()));
+      medios::modules::gpu::containerCheckpointKeyHex(
+          containerId.SerializeAsString()));
 }
 
 
@@ -1064,6 +1040,13 @@ static Isolator* createAssign(const Parameters& parameters)
   }
 
 #ifdef __linux__
+  Try<std::string> checkpointRoot =
+    medios::modules::gpu::resolveGpuCheckpointRoot(loaded->checkpointDir);
+  if (checkpointRoot.isError()) {
+    LOG(ERROR) << mediosgpu::ASSIGN_MODULE << ": " << checkpointRoot.error();
+    return nullptr;
+  }
+
   // The driver volume holds the libraries a container with its own image
   // needs. Its absence is logged and does not refuse the load: assignment
   // does not depend on it, and a container without its own rootfs uses the
@@ -1084,7 +1067,7 @@ static Isolator* createAssign(const Parameters& parameters)
   return new mediosgpu::GpuAssignIsolator(
       loaded->byResource,
       volume,
-      loaded->checkpointDir.getOrElse(mediosgpu::defaultGpuCheckpointRoot()));
+      checkpointRoot.get());
 #else
   return new mediosgpu::GpuAssignIsolator(loaded->discovered);
 #endif // __linux__
@@ -1105,9 +1088,16 @@ static Isolator* createDevices(const Parameters& parameters)
   }
 
 #ifdef __linux__
+  Try<std::string> checkpointRoot =
+    medios::modules::gpu::resolveGpuCheckpointRoot(loaded->checkpointDir);
+  if (checkpointRoot.isError()) {
+    LOG(ERROR) << mediosgpu::DEVICES_MODULE << ": " << checkpointRoot.error();
+    return nullptr;
+  }
+
   return new mediosgpu::GpuDevicesIsolator(
       loaded->byResource,
-      loaded->checkpointDir.getOrElse(mediosgpu::defaultGpuCheckpointRoot()));
+      checkpointRoot.get());
 #else
   return new mediosgpu::GpuDevicesIsolator(loaded->discovered);
 #endif // __linux__

@@ -24,6 +24,8 @@
 #include <string>
 #include <vector>
 
+#include <stout/error.hpp>
+#include <stout/option.hpp>
 #include <stout/os/exists.hpp>
 #include <stout/os/getenv.hpp>
 #include <stout/os/realpath.hpp>
@@ -88,9 +90,10 @@ inline bool isSafeBuildFallbackDir(const std::string& directory)
 }
 
 
-inline std::string defaultLauncherDir(const std::string& buildFallback)
+inline std::string resolveDefaultLauncherDir(
+    const Option<std::string>& exeDir,
+    const std::string& buildFallback)
 {
-  const Option<std::string> exeDir = currentExecutableDir();
   if (exeDir.isSome()) {
     if (containsLauncherHelpers(exeDir.get())) {
       return exeDir.get();
@@ -108,6 +111,32 @@ inline std::string defaultLauncherDir(const std::string& buildFallback)
   }
 
   return exeDir.getOrElse(buildFallback);
+}
+
+
+inline std::string defaultLauncherDir(const std::string& buildFallback)
+{
+  return resolveDefaultLauncherDir(currentExecutableDir(), buildFallback);
+}
+
+
+inline Option<Error> validateLauncherDirForDaemon(
+    const std::string& launcherDir,
+    uid_t effectiveUid)
+{
+  if (effectiveUid != 0) {
+    return None();
+  }
+
+  struct stat launcherStat;
+  if (::stat(launcherDir.c_str(), &launcherStat) == 0 &&
+      (launcherStat.st_mode & S_IWOTH) != 0) {
+    return Error(
+        "Refusing to start medios-node as root with world-writable "
+        "--launcher_dir '" + launcherDir + "'");
+  }
+
+  return None();
 }
 
 } // namespace internal {
