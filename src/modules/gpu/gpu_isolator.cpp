@@ -109,7 +109,8 @@ constexpr char DEVICES_MODULE[] = "com_medioslab_medios_gpu_devices";
 #ifdef __linux__
 static Try<std::string> ensurePrivateCheckpointDir(
     const std::string& checkpointRoot,
-    const ContainerID& containerId)
+    const ContainerID& containerId,
+    const std::string& containerDirectory)
 {
   Try<Nothing> rootCreated = os::mkdir(checkpointRoot);
   if (rootCreated.isError()) {
@@ -138,7 +139,8 @@ static Try<std::string> ensurePrivateCheckpointDir(
   const std::string containerDir = path::join(
       checkpointRoot,
       medios::modules::gpu::containerCheckpointKeyHex(
-          containerId.SerializeAsString()));
+          containerId.SerializeAsString(),
+          containerDirectory));
 
   Try<Nothing> created = os::mkdir(containerDir);
   if (created.isError()) {
@@ -160,12 +162,14 @@ static Try<std::string> ensurePrivateCheckpointDir(
 
 static std::string containerCheckpointDirPath(
     const std::string& checkpointRoot,
-    const ContainerID& containerId)
+    const ContainerID& containerId,
+    const std::string& containerDirectory)
 {
   return path::join(
       checkpointRoot,
       medios::modules::gpu::containerCheckpointKeyHex(
-          containerId.SerializeAsString()));
+          containerId.SerializeAsString(),
+          containerDirectory));
 }
 
 
@@ -242,8 +246,10 @@ public:
       const std::string key = state.container_id().SerializeAsString();
       recovered.insert(key);
 
-      const std::string checkpointDir =
-        containerCheckpointDirPath(checkpointRoot, state.container_id());
+      const std::string checkpointDir = containerCheckpointDirPath(
+          checkpointRoot,
+          state.container_id(),
+          state.directory());
 
       Try<Option<medios::modules::gpu::AllocationCheckpoint>> checkpoint =
         medios::modules::gpu::readAllocationCheckpoint(checkpointDir);
@@ -395,12 +401,17 @@ public:
       // record of them leaves them held for the lifetime of the node, and a
       // node that has done that to every device refuses GPU work while
       // nvidia-smi shows an idle GPU.
-      Try<std::string> checkpointDir =
-        ensurePrivateCheckpointDir(checkpointRoot, containerId);
+      Try<std::string> checkpointDir = ensurePrivateCheckpointDir(
+          checkpointRoot,
+          containerId,
+          containerConfig.directory());
 
       const std::string recordedDir = checkpointDir.isSome()
         ? checkpointDir.get()
-        : containerCheckpointDirPath(checkpointRoot, containerId);
+        : containerCheckpointDirPath(
+              checkpointRoot,
+              containerId,
+              containerConfig.directory());
 
       allocations[containerId.SerializeAsString()] = Allocation{
           resource, amount, granted, placed->whole, recordedDir};
@@ -822,7 +833,10 @@ public:
     // CUDA_VISIBLE_DEVICES naming a device it is not allowed to open.
     Try<Option<medios::modules::gpu::AllocationCheckpoint>> checkpoint =
       medios::modules::gpu::readAllocationCheckpoint(
-          containerCheckpointDirPath(checkpointRoot, containerId));
+          containerCheckpointDirPath(
+              checkpointRoot,
+              containerId,
+              containerConfig.directory()));
 
     if (checkpoint.isError()) {
       return process::Failure(

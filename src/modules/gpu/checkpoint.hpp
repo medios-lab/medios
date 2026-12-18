@@ -85,10 +85,14 @@ Try<bool> hasDaemonOwnedLegacyCheckpoint(
     const std::string& legacySandboxDirectory);
 
 
-// Derives a fixed-width 64-character lowercase SHA-256 hex directory key from a
-// serialized `ContainerID` protobuf so arbitrarily long or nested container IDs
-// (up to 242 characters per segment) never exceed filesystem `NAME_MAX` (255).
-std::string containerCheckpointKeyHex(const std::string& serializedContainerId);
+// Derives a fixed-width 64-character lowercase SHA-256 hex directory key from
+// `(containerDirectory, serializedContainerId)` so arbitrarily long or nested
+// container IDs never exceed filesystem `NAME_MAX` (255), and two node
+// instances on the same host with distinct `--work_dir` sandboxes never collide
+// even when standalone containers use identical `ContainerID`s.
+std::string containerCheckpointKeyHex(
+    const std::string& serializedContainerId,
+    const std::string& containerDirectory = "");
 
 
 // Resolves the root directory used to store per-container GPU allocation

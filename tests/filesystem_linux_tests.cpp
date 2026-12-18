@@ -59,6 +59,7 @@
 #include "node/containerizer/medios/containerizer.hpp"
 #include "node/containerizer/medios/isolators/filesystem/linux.hpp"
 #include "node/containerizer/medios/isolators/volume/image.hpp"
+#include "node/containerizer/medios/provisioner/backends/bind.hpp"
 #include "node/containerizer/medios/provisioner/provisioner.hpp"
 
 #include "tests/containerizer/docker_archive.hpp"
@@ -1574,6 +1575,55 @@ TEST_F(
   EXPECT_EQ(
       static_cast<unsigned long>(MS_BIND | MS_REMOUNT | MS_RDONLY),
       static_cast<unsigned long>(prepared->get().mounts(1).flags()));
+}
+
+
+TEST_F(
+    LinuxFilesystemIsolatorTest,
+    ROOT_BindBackendProvisionsReadOnlyAndDestroys)
+{
+  const string layerDir = path::join(os::getcwd(), "bind-layer");
+  const string rootfsDir = path::join(os::getcwd(), "bind-rootfs");
+  const string backendDir = path::join(os::getcwd(), "bind-backend");
+  ASSERT_SOME(os::mkdir(layerDir));
+  ASSERT_SOME(os::mkdir(backendDir));
+  ASSERT_SOME(os::write(path::join(layerDir, "immutable.txt"), "original"));
+
+  node::Flags flags;
+  Try<Owned<node::Backend>> created = node::BindBackend::create(flags);
+  ASSERT_SOME(created);
+  Owned<node::Backend> backend = created.get();
+
+  AWAIT_READY(backend->provision({layerDir}, rootfsDir, backendDir));
+
+  struct UnmountGuard
+  {
+    node::Backend* backend;
+    string rootfsDir;
+    string backendDir;
+    bool destroyed = false;
+    ~UnmountGuard()
+    {
+      if (!destroyed && backend != nullptr) {
+        backend->destroy(rootfsDir, backendDir).await();
+      }
+    }
+  } unmountGuard{backend.get(), rootfsDir, backendDir, false};
+
+  EXPECT_SOME_EQ("original", os::read(path::join(rootfsDir, "immutable.txt")));
+
+  // Provisioned bind rootfs must reject writes (`EROFS`) without mutating the
+  // shared cached base layer.
+  EXPECT_ERROR(os::write(path::join(rootfsDir, "immutable.txt"), "mutated"));
+  EXPECT_ERROR(os::write(path::join(rootfsDir, "injected.txt"), "injected"));
+  EXPECT_SOME_EQ("original", os::read(path::join(layerDir, "immutable.txt")));
+  EXPECT_FALSE(os::exists(path::join(layerDir, "injected.txt")));
+
+  AWAIT_EXPECT_TRUE(backend->destroy(rootfsDir, backendDir));
+  unmountGuard.destroyed = true;
+
+  EXPECT_FALSE(os::exists(rootfsDir));
+  EXPECT_SOME_EQ("original", os::read(path::join(layerDir, "immutable.txt")));
 }
 
 #endif // __linux__

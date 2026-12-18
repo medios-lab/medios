@@ -29,6 +29,7 @@
 #include <stout/os/close.hpp>
 #include <stout/os/exists.hpp>
 #include <stout/os/getenv.hpp>
+#include <stout/os/realpath.hpp>
 #include <stout/os/rm.hpp>
 #include <stout/os/strerror.hpp>
 #include <stout/os/write.hpp>
@@ -343,8 +344,22 @@ inline uint32_t rotr32(uint32_t x, unsigned int n)
 } // namespace {
 
 
-string containerCheckpointKeyHex(const string& serializedContainerId)
+string containerCheckpointKeyHex(
+    const string& serializedContainerId,
+    const string& containerDirectory)
 {
+  string material = serializedContainerId;
+  if (!containerDirectory.empty()) {
+    const Result<string> canonicalDir = os::realpath(containerDirectory);
+    const string effectiveDir =
+      canonicalDir.isSome() ? canonicalDir.get() : containerDirectory;
+    material.clear();
+    material.reserve(effectiveDir.size() + 1U + serializedContainerId.size());
+    material.append(effectiveDir);
+    material.push_back('\0');
+    material.append(serializedContainerId);
+  }
+
   static const uint32_t K[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
     0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
@@ -370,10 +385,10 @@ string containerCheckpointKeyHex(const string& serializedContainerId)
   };
 
   const uint64_t bitLen =
-    static_cast<uint64_t>(serializedContainerId.size()) * 8ULL;
+    static_cast<uint64_t>(material.size()) * 8ULL;
   vector<uint8_t> padded(
-      serializedContainerId.begin(),
-      serializedContainerId.end());
+      material.begin(),
+      material.end());
   padded.push_back(0x80U);
   while ((padded.size() % 64U) != 56U) {
     padded.push_back(0x00U);

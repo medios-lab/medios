@@ -1932,6 +1932,33 @@ TEST(GpuCheckpointTest, BoundsContainerCheckpointKeyAndRequiresPrivateRoot)
   EXPECT_EQ(64u, keyB.size());
   EXPECT_NE(keyA, keyB);
 
+  // Two nodes on the same host with distinct `--work_dir` container sandboxes
+  // produce disjoint 64-character checkpoint keys even when standalone
+  // `LAUNCH_CONTAINER` specifies the exact same `ContainerID`.
+  const std::string nodeASandbox = path::join(os::getcwd(), "node-a", "c-same");
+  const std::string nodeBSandbox = path::join(os::getcwd(), "node-b", "c-same");
+  ASSERT_SOME(os::mkdir(nodeASandbox));
+  ASSERT_SOME(os::mkdir(nodeBSandbox));
+
+  ContainerID sharedStandaloneId;
+  sharedStandaloneId.set_value("shared-standalone-id");
+  const std::string nodeAKey =
+    medios::modules::gpu::containerCheckpointKeyHex(
+        sharedStandaloneId.SerializeAsString(),
+        nodeASandbox);
+  const std::string nodeBKey =
+    medios::modules::gpu::containerCheckpointKeyHex(
+        sharedStandaloneId.SerializeAsString(),
+        nodeBSandbox);
+  EXPECT_EQ(64u, nodeAKey.size());
+  EXPECT_EQ(64u, nodeBKey.size());
+  EXPECT_NE(nodeAKey, nodeBKey);
+  EXPECT_EQ(
+      nodeAKey,
+      medios::modules::gpu::containerCheckpointKeyHex(
+          sharedStandaloneId.SerializeAsString(),
+          nodeASandbox));
+
   const std::string root = scratchContainerDirectory();
   const std::string longContainerDir = path::join(root, keyA);
   ASSERT_SOME(os::mkdir(longContainerDir));
