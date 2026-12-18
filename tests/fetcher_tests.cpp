@@ -1992,8 +1992,8 @@ TEST_F(
         path::join(bundleDir, "nested-link").c_str()));
 
     const Option<string> prevPrefix =
-      os::getenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX");
-    os::setenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX", allowedPrefix);
+      os::getenv("MEDIOS_FETCHER_ALLOWED_LOCAL_PREFIX");
+    os::setenv("MEDIOS_FETCHER_ALLOWED_LOCAL_PREFIX", allowedPrefix);
 
     medios::uri::CopyFetcherPlugin::Flags copyFlags;
     Try<Owned<medios::uri::Fetcher::Plugin>> copyPlugin =
@@ -2006,9 +2006,9 @@ TEST_F(
     AWAIT_FAILED(copied);
 
     if (prevPrefix.isSome()) {
-      os::setenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX", prevPrefix.get());
+      os::setenv("MEDIOS_FETCHER_ALLOWED_LOCAL_PREFIX", prevPrefix.get());
     } else {
-      os::unsetenv("MEDIOS_FETCHER_ALLOWED_LOCAL_URI_PREFIX");
+      os::unsetenv("MEDIOS_FETCHER_ALLOWED_LOCAL_PREFIX");
     }
   }
 }

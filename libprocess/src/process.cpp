@@ -3409,7 +3409,12 @@ string ProcessManager::absolutePath(const string& path)
     return path;
   }
 
-  if (processes.find(decode.get()) != processes.end()) {
+  bool isSpawnedProcess = false;
+  synchronized (processes_mutex) {
+    isSpawnedProcess = (processes.find(decode.get()) != processes.end());
+  }
+
+  if (isSpawnedProcess) {
     // Return path when the first token is a process id.
     return path;
   } else {

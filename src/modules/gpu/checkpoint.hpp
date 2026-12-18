@@ -75,6 +75,15 @@ Try<Option<AllocationCheckpoint>> readAllocationCheckpoint(
 // one.
 Try<Nothing> removeAllocationCheckpoint(const std::string& containerDirectory);
 
+
+// Detects whether a daemon-owned legacy checkpoint file exists directly inside
+// a container's sandbox directory from a pre-relocation node binary, so
+// recover() can refuse silent GPU double-allocation across an undrained
+// upgrade without letting an unprivileged switched-UID task plant a dummy file
+// to block node recovery.
+Try<bool> hasDaemonOwnedLegacyCheckpoint(
+    const std::string& legacySandboxDirectory);
+
 } // namespace gpu {
 } // namespace modules {
 } // namespace medios {

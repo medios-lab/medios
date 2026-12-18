@@ -305,6 +305,28 @@ Try<Nothing> removeAllocationCheckpoint(const string& containerDirectory)
   return Nothing();
 }
 
+
+Try<bool> hasDaemonOwnedLegacyCheckpoint(const string& legacySandboxDirectory)
+{
+  if (legacySandboxDirectory.empty()) {
+    return false;
+  }
+
+  const string path = allocationCheckpointPath(legacySandboxDirectory);
+
+  struct stat st;
+  if (::lstat(path.c_str(), &st) != 0) {
+    if (errno == ENOENT || errno == ENOTDIR) {
+      return false;
+    }
+    return Error(
+        "Failed to inspect legacy allocation checkpoint '" + path + "': " +
+        os::strerror(errno));
+  }
+
+  return st.st_uid == ::geteuid();
+}
+
 } // namespace gpu {
 } // namespace modules {
 } // namespace medios {

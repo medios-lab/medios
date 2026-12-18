@@ -280,10 +280,27 @@ public:
             "without guessing which devices it holds");
       }
 
-      // No checkpoint means the container was never assigned a GPU claim --
-      // declined at prepare, or a non-GPU container on a GPU node -- and
-      // there is nothing for this module to rebuild for it.
+      // No checkpoint in the private runtime directory: verify the container
+      // does not carry a daemon-owned legacy checkpoint in its sandbox from an
+      // undrained pre-upgrade node before treating it as a non-GPU container.
       if (checkpoint->isNone()) {
+        Try<bool> legacy =
+          medios::modules::gpu::hasDaemonOwnedLegacyCheckpoint(
+              state.directory());
+        if (legacy.isError()) {
+          return process::Failure(
+              "GPU module: could not inspect legacy checkpoint for recovered "
+              "container " + stringify(state.container_id()) + ": " +
+              legacy.error());
+        }
+        if (*legacy) {
+          return process::Failure(
+              "GPU module: recovered container " +
+              stringify(state.container_id()) + " has a legacy sandbox GPU "
+              "checkpoint in '" + state.directory() + "' but none in '" +
+              checkpointDir + "'; drain running GPU containers before "
+              "upgrading across checkpoint directory relocation");
+        }
         continue;
       }
 

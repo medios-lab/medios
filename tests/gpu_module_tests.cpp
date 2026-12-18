@@ -1890,6 +1890,16 @@ TEST(GpuCheckpointTest, RejectsSymlinkAndFifoCheckpointFiles)
   struct stat st;
   ASSERT_EQ(0, ::lstat(checkpointPath.c_str(), &st));
   EXPECT_EQ(static_cast<mode_t>(S_IRUSR | S_IWUSR), st.st_mode & 0777);
+
+  // Legacy sandbox checkpoint detection reports true when a daemon-owned
+  // checkpoint file is present and false once removed.
+  EXPECT_SOME_EQ(
+      true,
+      medios::modules::gpu::hasDaemonOwnedLegacyCheckpoint(directory));
+  ASSERT_SOME(medios::modules::gpu::removeAllocationCheckpoint(directory));
+  EXPECT_SOME_EQ(
+      false,
+      medios::modules::gpu::hasDaemonOwnedLegacyCheckpoint(directory));
 }
 
 
