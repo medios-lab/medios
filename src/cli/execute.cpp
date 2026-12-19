@@ -533,6 +533,36 @@ protected:
     }
   }
 
+  void onFinalAckComplete(const Future<medios::v1::scheduler::APIResult>&)
+  {
+    teardownAndTerminate();
+  }
+
+  void teardownAndTerminate()
+  {
+    if (state == SUBSCRIBED && frameworkInfo.has_id()) {
+      Call call;
+      call.set_type(Call::TEARDOWN);
+      call.mutable_framework_id()->CopyFrom(frameworkInfo.id());
+      medios->call(call)
+        .onAny(process::defer(self(), &Self::onTeardownComplete, lambda::_1));
+      process::delay(Seconds(2), self(), &Self::forceTerminate);
+      return;
+    }
+
+    terminate(self());
+  }
+
+  void onTeardownComplete(const Future<medios::v1::scheduler::APIResult>&)
+  {
+    terminate(self());
+  }
+
+  void forceTerminate()
+  {
+    terminate(self());
+  }
+
   void connected()
   {
     state = CONNECTED;
@@ -1058,6 +1088,8 @@ protected:
            << status.limitation().resources() << endl;
     }
 
+    Option<Future<medios::v1::scheduler::APIResult>> ackFuture;
+
     if (status.has_uuid()) {
       Call call;
       call.set_type(Call::ACKNOWLEDGE);
@@ -1070,7 +1102,7 @@ protected:
       acknowledge->mutable_task_id()->CopyFrom(status.task_id());
       acknowledge->set_uuid(status.uuid());
 
-      medios->send(call);
+      ackFuture = medios->call(call);
     }
 
     // If a task kill delay has been specified, schedule task kill.
@@ -1093,15 +1125,20 @@ protected:
       terminatedTasks.insert(status.task_id());
       terminatedTaskCount++;
 
-      if (task.isSome()) {
-        if (static_cast<size_t>(terminatedTaskCount) >= taskCount) {
-          sendTeardown();
-          terminate(self());
-        }
-      } else {
-        if (terminatedTaskCount == taskGroup->tasks().size()) {
-          sendTeardown();
-          terminate(self());
+      const bool allTerminated = task.isSome()
+        ? (static_cast<size_t>(terminatedTaskCount) >= taskCount)
+        : (terminatedTaskCount == taskGroup->tasks().size());
+
+      if (allTerminated) {
+        // Wait for the multistage HTTP `ACKNOWLEDGE` and `TEARDOWN` calls to
+        // complete on `MediosProcess` before terminating so `Medios::stop()`
+        // does not drop their continuations (MESOS-9274).
+        if (ackFuture.isSome()) {
+          ackFuture->onAny(
+              process::defer(self(), &Self::onFinalAckComplete, lambda::_1));
+          process::delay(Seconds(2), self(), &Self::forceTerminate);
+        } else {
+          teardownAndTerminate();
         }
       }
     }

@@ -347,8 +347,8 @@ bool ClusterFixture::startNode(
 string ClusterFixture::httpGet(int controllerPort, const string& path)
 {
   const string command =
-      "curl -sS --fail --max-time 10 http://127.0.0.1:" +
-      std::to_string(controllerPort) + path;
+      "curl -sS --fail --max-time 10 'http://127.0.0.1:" +
+      std::to_string(controllerPort) + path + "'";
 
   FILE* pipe = ::popen(command.c_str(), "r");
   if (pipe == nullptr) return "";
