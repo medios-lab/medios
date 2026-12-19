@@ -29,7 +29,9 @@
 
 #include <medios/v1/scheduler/scheduler.hpp>
 
+#include <process/authenticator.hpp>
 #include <process/clock.hpp>
+#include <process/firewall.hpp>
 #include <process/future.hpp>
 #include <process/gmock.hpp>
 #include <process/gtest.hpp>
@@ -9541,6 +9543,213 @@ TEST_P(
   // Verify the output matches what we sent.
   ASSERT_TRUE(stderrReceived.empty());
   ASSERT_EQ(data, stdoutReceived);
+}
+
+
+class EndpointSecurityAPITest : public MediosTest {};
+
+
+TEST_F(
+    EndpointSecurityAPITest,
+    ProcessesRegistrarMetricsAndFirewallEnforceAuthAclsAndCanonicalPaths)
+{
+  ACLs acls;
+  acls.set_permissive(false);
+
+  // Allow DEFAULT_CREDENTIAL on all cluster setup actions and specific GET
+  // endpoints, while DEFAULT_CREDENTIAL_2 is authenticated but unauthorized.
+  {
+    medios::ACL::RegisterNode* acl = acls.add_register_nodes();
+    acl->mutable_principals()->set_type(medios::ACL::Entity::ANY);
+    acl->mutable_nodes()->set_type(medios::ACL::Entity::ANY);
+  }
+  {
+    medios::ACL::GetEndpoint* acl = acls.add_get_endpoints();
+    acl->mutable_principals()->add_values(DEFAULT_CREDENTIAL.principal());
+    acl->mutable_paths()->add_values("/__processes__");
+    acl->mutable_paths()->add_values("/registrar/registry");
+    acl->mutable_paths()->add_values("/metrics/snapshot");
+  }
+
+  controller::Flags controllerFlags = CreateControllerFlags();
+  controllerFlags.acls = acls;
+
+  Try<Owned<cluster::Controller>> controller = StartController(controllerFlags);
+  ASSERT_SOME(controller);
+
+  node::Flags nodeFlags = CreateNodeFlags();
+  nodeFlags.acls = acls;
+
+  Owned<ControllerDetector> detector = controller.get()->createDetector();
+  Try<Owned<cluster::Node>> node = StartNode(detector.get(), nodeFlags);
+  ASSERT_SOME(node);
+
+  // 1. `/__processes__` requires readonly authentication and GET_ENDPOINT ACL.
+  //    In `medios-tests`, `tests/main.cpp` binds libprocess built-in endpoints
+  //    to `tests::READONLY_HTTP_AUTHENTICATION_REALM`, so register the Basic
+  //    authenticator on that realm for the duration of this check.
+  {
+    hashmap<string, string> readonlyCredentials;
+    readonlyCredentials[DEFAULT_CREDENTIAL.principal()] =
+      DEFAULT_CREDENTIAL.secret();
+    readonlyCredentials[DEFAULT_CREDENTIAL_2.principal()] =
+      DEFAULT_CREDENTIAL_2.secret();
+
+    AWAIT_READY(http::authentication::setAuthenticator(
+        READONLY_HTTP_AUTHENTICATION_REALM,
+        Owned<http::authentication::Authenticator>(
+            new http::authentication::BasicAuthenticator(
+                READONLY_HTTP_AUTHENTICATION_REALM,
+                readonlyCredentials))));
+
+    struct RealmCleanup
+    {
+      ~RealmCleanup()
+      {
+        http::authentication::unsetAuthenticator(
+            READONLY_HTTP_AUTHENTICATION_REALM)
+          .await();
+      }
+    } realmCleanup;
+
+    http::URL url(
+        "http",
+        process::address().ip,
+        process::address().port,
+        "/__processes__");
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Unauthorized({}).status,
+        http::get(url));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Forbidden().status,
+        http::get(url, createBasicAuthHeaders(DEFAULT_CREDENTIAL_2)));
+
+    http::URL trailingSlashUrl(
+        "http",
+        process::address().ip,
+        process::address().port,
+        "/__processes__/");
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Forbidden().status,
+        http::get(
+            trailingSlashUrl, createBasicAuthHeaders(DEFAULT_CREDENTIAL_2)));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::OK().status,
+        http::get(url, createBasicAuthHeaders(DEFAULT_CREDENTIAL)));
+  }
+
+  // 2. `/registrar(N)/registry` requires readonly auth and GET_ENDPOINT ACL.
+  {
+    const process::UPID registrarPid = controller.get()->registrar->pid();
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Unauthorized({}).status,
+        http::get(registrarPid, "registry"));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Forbidden().status,
+        http::get(
+            registrarPid,
+            "registry",
+            None(),
+            createBasicAuthHeaders(DEFAULT_CREDENTIAL_2)));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::OK().status,
+        http::get(
+            registrarPid,
+            "registry",
+            None(),
+            createBasicAuthHeaders(DEFAULT_CREDENTIAL)));
+  }
+
+  // 3. `Call::GET_METRICS` enforces `/metrics/snapshot` ACL on controller & node.
+  {
+    v1::controller::Call controllerCall;
+    controllerCall.set_type(v1::controller::Call::GET_METRICS);
+    controllerCall.mutable_get_metrics();
+
+    http::Headers deniedHeaders = createBasicAuthHeaders(DEFAULT_CREDENTIAL_2);
+    deniedHeaders["Accept"] = APPLICATION_JSON;
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Forbidden().status,
+        http::post(
+            controller.get()->pid,
+            "api/v1",
+            deniedHeaders,
+            serialize(ContentType::JSON, controllerCall),
+            APPLICATION_JSON));
+
+    http::Headers allowedHeaders = createBasicAuthHeaders(DEFAULT_CREDENTIAL);
+    allowedHeaders["Accept"] = APPLICATION_JSON;
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::OK().status,
+        http::post(
+            controller.get()->pid,
+            "api/v1",
+            allowedHeaders,
+            serialize(ContentType::JSON, controllerCall),
+            APPLICATION_JSON));
+
+    v1::node::Call nodeCall;
+    nodeCall.set_type(v1::node::Call::GET_METRICS);
+    nodeCall.mutable_get_metrics();
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::Forbidden().status,
+        http::post(
+            node.get()->pid,
+            "api/v1",
+            deniedHeaders,
+            serialize(ContentType::JSON, nodeCall),
+            APPLICATION_JSON));
+
+    AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+        http::OK().status,
+        http::post(
+            node.get()->pid,
+            "api/v1",
+            allowedHeaders,
+            serialize(ContentType::JSON, nodeCall),
+            APPLICATION_JSON));
+  }
+
+  // 4. `DisabledEndpointsFirewallRule` blocks canonicalized slashes, trailing
+  //    slashes, percent-encoded paths, and `/files/*` routes.
+  {
+    const string controllerStatePath =
+      "/" + controller.get()->pid.id + "/state";
+    hashset<string> disabled = {"/files/browse", controllerStatePath};
+
+    process::firewall::install({process::Owned<process::firewall::FirewallRule>(
+        new process::firewall::DisabledEndpointsFirewallRule(disabled))});
+
+    const http::Headers authHeaders =
+      createBasicAuthHeaders(DEFAULT_CREDENTIAL);
+
+    for (const string& variant : {
+           string("/files/browse"),
+           string("/files//browse/"),
+           string("/%66iles/browse"),
+           controllerStatePath,
+           controllerStatePath + "/",
+           "/" + controller.get()->pid.id + "//%73tate/"}) {
+      http::URL blockedUrl(
+          "http",
+          process::address().ip,
+          process::address().port,
+          variant);
+      AWAIT_EXPECT_RESPONSE_STATUS_EQ(
+          http::Forbidden().status,
+          http::get(blockedUrl, authHeaders))
+        << variant;
+    }
+
+    process::firewall::install({});
+  }
 }
 
 } // namespace tests {

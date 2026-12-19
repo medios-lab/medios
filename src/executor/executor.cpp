@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstring>
 #include <queue>
 #include <string>
 
@@ -276,8 +277,17 @@ public:
       authenticationToken = value.get();
     }
 
-    // Erase the auth token from the environment so that it is not visible to
-    // other processes in the same PID namespace.
+    // Scrub the initial environment buffer in-place before erasing the auth
+    // token so that it is not visible to child processes or same-UID readers
+    // of `/proc/<pid>/environ` when no PID namespace isolator is active.
+    char* rawToken = ::getenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
+    if (rawToken != nullptr) {
+      volatile char* p = rawToken;
+      size_t len = std::strlen(rawToken);
+      while (len-- > 0) {
+        *p++ = '\0';
+      }
+    }
     os::eraseenv("MEDIOS_EXECUTOR_AUTHENTICATION_TOKEN");
 
     // Get checkpointing status from environment.

@@ -18,6 +18,8 @@
 
 #ifndef __WINDOWS__
 #include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif // __WINDOWS__
 
 #include <set>
@@ -73,6 +75,7 @@
 #include "common/domain_sockets.hpp"
 
 #include "common/http.hpp"
+#include "common/launcher_dir.hpp"
 
 #include "hook/manager.hpp"
 
@@ -660,8 +663,10 @@ int main(int argc, char** argv)
                        << "`main()` was not the function's first invocation";
   }
 
-  spawn(new VersionProcess(), true);
-
+  // Install configured firewall rules immediately after `process::initialize()`
+  // so built-in libprocess endpoints are protected throughout startup work;
+  // `DisabledEndpointsFirewallRule` resolves actor aliases dynamically as
+  // `Files` and `Node` spawn.
   if (flags.firewall_rules.isSome()) {
     vector<Owned<FirewallRule>> rules;
 
@@ -679,6 +684,8 @@ int main(int argc, char** argv)
 
     process::firewall::install(std::move(rules));
   }
+
+  spawn(new VersionProcess(), true);
 
   // Initialize modules.
   if (flags.modules.isSome() && flags.modulesDir.isSome()) {
@@ -809,6 +816,14 @@ int main(int argc, char** argv)
   // than enumerating and destroying the first node's live containers as
   // orphans. `runtimeLockFd` stays open for the lifetime of `main()` and uses
   // `O_CLOEXEC` so child executors do not inherit the descriptor.
+  const Option<Error> launcherDirError =
+    medios::internal::validateLauncherDirForDaemon(
+        flags.launcher_dir,
+        ::geteuid());
+  if (launcherDirError.isSome()) {
+    EXIT(EXIT_FAILURE) << launcherDirError->message;
+  }
+
   Try<Nothing> runtimeDir = os::mkdir(flags.runtime_dir);
   if (runtimeDir.isError()) {
     EXIT(EXIT_FAILURE)
@@ -1008,6 +1023,7 @@ int main(int argc, char** argv)
       authorizer_);
 
   process::spawn(node);
+
   process::wait(node->self());
 
   delete node;

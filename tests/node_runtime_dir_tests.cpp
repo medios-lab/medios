@@ -12,6 +12,9 @@
 // check that stops it from abandoning containers it started under the
 // directory that earlier releases shared between all nodes on a host.
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <string>
 
 #include <gtest/gtest.h>
@@ -25,6 +28,8 @@
 #include <stout/strings.hpp>
 
 #include <stout/tests/utils.hpp>
+
+#include "common/launcher_dir.hpp"
 
 #include "node/paths.hpp"
 #include "node/runtime_dir.hpp"
@@ -146,6 +151,77 @@ TEST_F(NodeRuntimeDirTest, OwnContainerIsRefused)
   ASSERT_ERROR(check);
   EXPECT_TRUE(strings::contains(check.error(), base()));
   EXPECT_TRUE(strings::contains(check.error(), "container-of-this-node"));
+}
+
+
+TEST_F(
+    NodeRuntimeDirTest,
+    LauncherDirRelocatedDiscoveryAndRootWorldWritableRejection)
+{
+  const Result<string> canonicalRoot = os::realpath(sandbox.get());
+  ASSERT_SOME(canonicalRoot);
+
+  // 1. Co-located helpers beside the executable (`<prefix>/bin`) take priority
+  //    over `PKGLIBEXECDIR` fallback.
+  const string colocatedBin = path::join(canonicalRoot.get(), "colocated", "bin");
+  const string fallbackDir = path::join(canonicalRoot.get(), "fallback");
+  ASSERT_SOME(os::mkdir(colocatedBin));
+  ASSERT_SOME(os::mkdir(fallbackDir));
+  ASSERT_SOME(os::write(path::join(colocatedBin, "medios-executor"), ""));
+  ASSERT_SOME(os::write(path::join(fallbackDir, "medios-executor"), ""));
+
+  EXPECT_EQ(
+      colocatedBin,
+      medios::internal::resolveDefaultLauncherDir(colocatedBin, fallbackDir));
+
+  // 2. Standard relocated FHS prefix (`<prefix>/bin/medios-node` with helpers
+  //    under `<prefix>/libexec/medios`) resolves `<prefix>/libexec/medios`
+  //    without `--launcher_dir` even when `PKGLIBEXECDIR` is absent.
+  const string fhsRoot = path::join(canonicalRoot.get(), "relocated-fhs");
+  const string fhsBin = path::join(fhsRoot, "bin");
+  const string fhsLibexec = path::join(fhsRoot, "libexec", "medios");
+  ASSERT_SOME(os::mkdir(fhsBin));
+  ASSERT_SOME(os::mkdir(fhsLibexec));
+  ASSERT_SOME(os::write(path::join(fhsLibexec, "medios-fetcher"), ""));
+
+  EXPECT_EQ(
+      fhsLibexec,
+      medios::internal::resolveDefaultLauncherDir(
+          fhsBin,
+          path::join(canonicalRoot.get(), "nonexistent-pkglibexecdir")));
+
+  // 3. A world-writable `buildFallback` is rejected by `isSafeBuildFallbackDir`
+  //    and `validateLauncherDirForDaemon(..., /*effectiveUid=*/0)` refuses
+  //    world-writable `--launcher_dir` (including through a symlink).
+  const string worldWritable = path::join(canonicalRoot.get(), "world-writable");
+  ASSERT_SOME(os::mkdir(worldWritable));
+  ASSERT_SOME(os::write(path::join(worldWritable, "medios-executor"), ""));
+  ASSERT_EQ(0, ::chmod(worldWritable.c_str(), 0777));
+
+  EXPECT_FALSE(medios::internal::isSafeBuildFallbackDir(worldWritable));
+
+  const Option<Error> rootRejected =
+    medios::internal::validateLauncherDirForDaemon(worldWritable, 0);
+  ASSERT_SOME(rootRejected);
+  EXPECT_TRUE(strings::contains(
+      rootRejected->message,
+      "Refusing to start medios-node as root with world-writable "
+      "--launcher_dir"));
+
+  const string symlinkToWorldWritable =
+    path::join(canonicalRoot.get(), "symlink-launcher");
+  ASSERT_EQ(
+      0,
+      ::symlink(worldWritable.c_str(), symlinkToWorldWritable.c_str()));
+  EXPECT_SOME(
+      medios::internal::validateLauncherDirForDaemon(
+          symlinkToWorldWritable,
+          0));
+
+  ASSERT_EQ(0, ::chmod(fhsLibexec.c_str(), 0755));
+  EXPECT_NONE(medios::internal::validateLauncherDirForDaemon(fhsLibexec, 0));
+  EXPECT_NONE(
+      medios::internal::validateLauncherDirForDaemon(worldWritable, 1000));
 }
 
 } // namespace tests {

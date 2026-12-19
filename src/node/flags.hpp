@@ -152,6 +152,7 @@ public:
 #if ENABLE_SECCOMP_ISOLATOR
   Option<std::string> seccomp_config_dir;
   Option<std::string> seccomp_profile_name;
+  bool disallow_seccomp_unconfined;
 #endif
   bool http_command_executor;
   Option<NodeCapabilities> node_features;

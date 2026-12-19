@@ -1094,6 +1094,56 @@ TEST_F(LinuxSeccompIsolatorTest, ROOT_SECCOMP_LaunchWithSeccompDisabled)
 }
 
 
+TEST_F(
+    LinuxSeccompIsolatorTest,
+    ROOT_SECCOMP_LaunchWithUnconfinedDisallowedFails)
+{
+  const string config =
+    R"~(
+    {
+      "defaultAction": "SCMP_ACT_ALLOW",
+      "syscalls": []
+    })~";
+
+  node::Flags flags = CreateNodeFlags();
+  flags.seccomp_profile_name = createProfile(config);
+  flags.disallow_seccomp_unconfined = true;
+
+  Try<MediosContainerizer*> create =
+    MediosContainerizer::create(flags, false);
+  ASSERT_SOME(create);
+
+  Owned<MediosContainerizer> containerizer(create.get());
+
+  NodeState state;
+  state.id = NodeID();
+  AWAIT_READY(containerizer->recover(state));
+
+  ContainerID containerId;
+  containerId.set_value(id::UUID::random().toString());
+
+  Try<string> directory = environment->mkdtemp();
+  ASSERT_SOME(directory);
+
+  auto containerConfig = createContainerConfig(
+      None(),
+      createExecutorInfo("executor", "uname", "cpus:1"),
+      directory.get());
+
+  ContainerInfo* container = containerConfig.mutable_container_info();
+  container->set_type(ContainerInfo::MEDIOS);
+  container->mutable_linux_info()->mutable_seccomp()->set_unconfined(true);
+
+  Future<Containerizer::LaunchResult> launch = containerizer->launch(
+      containerId,
+      containerConfig,
+      map<string, string>(),
+      None());
+
+  AWAIT_FAILED(launch);
+}
+
+
 // This test verifies that we can launch a task container with overridden
 // Seccomp profile.
 TEST_F(LinuxSeccompIsolatorTest, ROOT_SECCOMP_LaunchWithOverriddenProfile)

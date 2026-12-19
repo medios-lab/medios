@@ -16,6 +16,7 @@
 
 #include <sys/wait.h>
 
+#include <filesystem>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -89,6 +90,31 @@ Future<Nothing> CopyFetcherPlugin::fetch(
   Option<Error> localError = uri::validateLocalSourcePath(uri.path());
   if (localError.isSome()) {
     return Failure(localError->message);
+  }
+
+  // If copying a directory tree, validate every nested entry (including
+  // symlinks) against local URI confinement before `cp -a` preserves links.
+  std::error_code ec;
+  const std::filesystem::file_status rootStatus =
+    std::filesystem::status(uri.path(), ec);
+  if (!ec && std::filesystem::is_directory(rootStatus)) {
+    for (std::filesystem::recursive_directory_iterator it(
+             uri.path(),
+             std::filesystem::directory_options::none,
+             ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+      Option<Error> nestedError =
+        uri::validateLocalSourcePath(it->path().string());
+      if (nestedError.isSome()) {
+        return Failure(nestedError->message);
+      }
+    }
+    if (ec) {
+      return Failure(
+          "Failed to inspect local URI directory '" + uri.path() +
+          "': " + ec.message());
+    }
   }
 
   // TODO(jojy): Verify that the path is a file.

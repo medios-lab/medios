@@ -47,8 +47,9 @@ namespace tests {
 MockRegistrar::MockRegistrar(
     const controller::Flags& flags,
     medios::state::State* state,
-    const Option<string>& authenticationRealm)
-  : Registrar(flags, state, authenticationRealm)
+    const Option<string>& authenticationRealm,
+    const Option<Authorizer*>& authorizer)
+  : Registrar(flags, state, authenticationRealm, authorizer)
 {
   // The default behavior is to call the original method.
   ON_CALL(*this, apply(_))

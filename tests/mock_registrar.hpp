@@ -41,7 +41,8 @@ class MockRegistrar : public medios::internal::controller::Registrar
 public:
   MockRegistrar(const controller::Flags& flags,
                 medios::state::State* state,
-                const Option<std::string>& authenticationRealm = None());
+                const Option<std::string>& authenticationRealm = None(),
+                const Option<Authorizer*>& authorizer = None());
 
   ~MockRegistrar() override;
 

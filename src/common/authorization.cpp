@@ -45,12 +45,14 @@ namespace authorization {
 // Set of endpoint whose access is protected with the authorization
 // action `GET_ENDPOINTS_WITH_PATH`.
 hashset<string> AUTHORIZABLE_ENDPOINTS{
+    "/__processes__",
     "/containers",
     "/containerizer/debug",
     "/files/debug",
     "/logging/toggle",
     "/metrics/snapshot",
-    "/monitor/statistics"};
+    "/monitor/statistics",
+    "/registrar/registry"};
 
 
 Future<bool> collectAuthorizations(const vector<Future<bool>>& authorizations)
@@ -116,7 +118,19 @@ const AuthorizationCallbacks createAuthorizationCallbacks(
   Callback getEndpoint = [authorizer](
       const process::http::Request& httpRequest,
       const Option<Principal>& principal) -> Future<bool> {
-        const string path = httpRequest.url.path;
+        vector<string> tokens;
+        foreach (const string& rawToken,
+                 strings::tokenize(httpRequest.url.path, "/")) {
+          Try<string> decoded = process::http::decode(rawToken);
+          if (decoded.isError()) {
+            return false;
+          }
+          if (!decoded->empty()) {
+            tokens.push_back(decoded.get());
+          }
+        }
+        const string path =
+          tokens.empty() ? "/" : ("/" + strings::join("/", tokens));
 
         if (!AUTHORIZABLE_ENDPOINTS.contains(path)) {
           return Failure(
@@ -140,6 +154,7 @@ const AuthorizationCallbacks createAuthorizationCallbacks(
         return authorizer->authorized(authorizationRequest);
       };
 
+  callbacks.insert(std::make_pair("/__processes__", getEndpoint));
   callbacks.insert(std::make_pair("/logging/toggle", getEndpoint));
   callbacks.insert(std::make_pair("/metrics/snapshot", getEndpoint));
 

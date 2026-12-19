@@ -32,6 +32,9 @@
 
 #include <stout/os/exists.hpp>
 #include <stout/os/mkdir.hpp>
+#include <stout/os/realpath.hpp>
+#include <stout/path.hpp>
+#include <stout/result.hpp>
 
 #include "common/protobuf_utils.hpp"
 
@@ -59,6 +62,47 @@ using medios::node::Isolator;
 namespace medios {
 namespace internal {
 namespace node {
+
+namespace {
+
+Try<Nothing> verifyConfinedTarget(
+    const string& baseDir,
+    const string& targetPath)
+{
+  foreach (const string& component, strings::tokenize(targetPath, "/")) {
+    if (component == "..") {
+      return Error("Mount target '" + targetPath + "' contains '..'");
+    }
+  }
+
+  string existing = targetPath;
+  while (!os::exists(existing) && existing != "/") {
+    existing = Path(existing).dirname();
+  }
+
+  const Result<string> resolvedExisting = os::realpath(existing);
+  if (!resolvedExisting.isSome()) {
+    return Error(
+        "Mount target ancestor '" + existing + "' cannot be resolved");
+  }
+
+  const Result<string> resolvedBase = os::realpath(baseDir);
+  if (!resolvedBase.isSome()) {
+    return Error(
+        "Container root directory '" + baseDir + "' cannot be resolved");
+  }
+
+  if (resolvedExisting.get() != resolvedBase.get() &&
+      !strings::startsWith(resolvedExisting.get(), resolvedBase.get() + "/")) {
+    return Error(
+        "Mount target '" + targetPath + "' resolves to '" +
+        resolvedExisting.get() + "', outside '" + resolvedBase.get() + "'");
+  }
+
+  return Nothing();
+}
+
+} // namespace {
 
 VolumeImageIsolatorProcess::VolumeImageIsolatorProcess(
     const Flags& _flags,
@@ -134,6 +178,19 @@ Future<Option<ContainerLaunchInfo>> VolumeImageIsolatorProcess::prepare(
     // a dependency on that isolator, and it assumes that if the
     // container specifies a rootfs the sandbox is already bind
     // mounted into the container.
+    if (volume.container_path().empty()) {
+      return Failure("Image volume 'container_path' must not be empty");
+    }
+
+    foreach (const string& component,
+             strings::tokenize(volume.container_path(), "/")) {
+      if (component == "..") {
+        return Failure(
+            "Image volume container_path '" + volume.container_path() +
+            "' must not contain '..'");
+      }
+    }
+
     if (path::is_absolute(volume.container_path())) {
       // To specify an image volume for a container, operators should
       // be allowed to define the 'container_path' either as an absolute
@@ -143,6 +200,12 @@ Future<Option<ContainerLaunchInfo>> VolumeImageIsolatorProcess::prepare(
         target = path::join(
             containerConfig.rootfs(),
             volume.container_path());
+
+        Try<Nothing> confined =
+          verifyConfinedTarget(containerConfig.rootfs(), target);
+        if (confined.isError()) {
+          return Failure(confined.error());
+        }
 
         Try<Nothing> mkdir = os::mkdir(target);
         if (mkdir.isError()) {
@@ -163,6 +226,12 @@ Future<Option<ContainerLaunchInfo>> VolumeImageIsolatorProcess::prepare(
         target = path::join(containerConfig.rootfs(),
                             flags.sandbox_directory,
                             volume.container_path());
+
+        Try<Nothing> confinedRootfs =
+          verifyConfinedTarget(containerConfig.rootfs(), target);
+        if (confinedRootfs.isError()) {
+          return Failure(confinedRootfs.error());
+        }
       } else {
         target = path::join(containerConfig.directory(),
                             volume.container_path());
@@ -175,6 +244,12 @@ Future<Option<ContainerLaunchInfo>> VolumeImageIsolatorProcess::prepare(
       const string mountPoint = path::join(
           containerConfig.directory(),
           volume.container_path());
+
+      Try<Nothing> confinedSandbox =
+        verifyConfinedTarget(containerConfig.directory(), mountPoint);
+      if (confinedSandbox.isError()) {
+        return Failure(confinedSandbox.error());
+      }
 
       Try<Nothing> mkdir = os::mkdir(mountPoint);
       if (mkdir.isError()) {
@@ -240,10 +315,21 @@ Future<Option<ContainerLaunchInfo>> VolumeImageIsolatorProcess::_prepare(
           "Provisioned rootfs '" + source + "' does not exist");
     }
 
-    *launchInfo.add_mounts() = protobuf::node::createContainerMount(
-        source,
-        target,
-        MS_BIND | MS_REC | (volumeMode == Volume::RO ? MS_RDONLY : 0));
+    if (volumeMode == Volume::RO) {
+      *launchInfo.add_mounts() = protobuf::node::createContainerMount(
+          source,
+          target,
+          MS_BIND);
+      *launchInfo.add_mounts() = protobuf::node::createContainerMount(
+          source,
+          target,
+          MS_BIND | MS_REMOUNT | MS_RDONLY);
+    } else {
+      *launchInfo.add_mounts() = protobuf::node::createContainerMount(
+          source,
+          target,
+          MS_BIND | MS_REC);
+    }
   }
 
   return launchInfo;

@@ -1650,8 +1650,18 @@ Future<Response> Controller::Http::getMetrics(
     timeout = Nanoseconds(call.get_metrics().timeout().nanoseconds());
   }
 
-  return process::metrics::snapshot(timeout)
-    .then([contentType](const map<string, double>& metrics) -> Response {
+  return authorizeEndpoint(
+      "/metrics/snapshot",
+      "GET",
+      controller->authorizer,
+      principal)
+    .then([timeout, contentType](bool approved) -> Future<Response> {
+      if (!approved) {
+        return Forbidden();
+      }
+
+      return process::metrics::snapshot(timeout)
+        .then([contentType](const map<string, double>& metrics) -> Response {
       // Serialize the following message:
       //
       //   medios::controller::Response response;
@@ -1710,6 +1720,7 @@ Future<Response> Controller::Http::getMetrics(
         default:
           return NotAcceptable("Request must accept json or protobuf");
       }
+        });
     });
 }
 

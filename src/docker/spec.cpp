@@ -245,9 +245,9 @@ static bool isValidLayerId(const string& id)
 
 Option<Error> validate(const ImageManifest& manifest)
 {
-  if (!manifest.has_id() || !isValidLayerId(manifest.id())) {
+  if (manifest.has_id() && !isValidLayerId(manifest.id())) {
     return Error(
-        "Invalid or missing 'id' in Docker v1 image manifest: '" +
+        "Invalid 'id' in Docker v1 image manifest: '" +
         manifest.id() + "' (expected hexadecimal layer identifier)");
   }
 
@@ -385,6 +385,11 @@ Try<ImageManifest> parse(const JSON::Object& json)
     Try<v1::ImageManifest> v1 = v1::parse(v1Compatibility.get());
     if (v1.isError()) {
       return Error("Parsing v1Compatibility protobuf failed: " + v1.error());
+    }
+
+    if (!v1->has_id() || !v1::isValidLayerId(v1->id())) {
+      return Error(
+          "Missing or invalid 'id' in Docker v2 schema 1 v1Compatibility");
     }
 
     CHECK(!manifest->history(i).has_v1());

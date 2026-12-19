@@ -13,6 +13,9 @@
 #include <sys/mount.h>
 #endif // __linux__
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <map>
 #include <string>
 
@@ -134,6 +137,10 @@ static Modules gpuModules(
     Parameter* parameter = module->add_parameters();
     parameter->set_key("units");
     parameter->set_value(units);
+
+    Parameter* checkpointDir = module->add_parameters();
+    checkpointDir->set_key("checkpoint_dir");
+    checkpointDir->set_value(path::join(os::getcwd(), "gpu-checkpoints"));
   }
 
   return modules;
@@ -1855,6 +1862,166 @@ TEST(GpuCheckpointTest, RemoveIsIdempotentAndMissingIsNotAnError)
   // Removing what is already gone is the cleanup() case for a container this
   // module never granted anything to, and must not be refused.
   ASSERT_SOME(medios::modules::gpu::removeAllocationCheckpoint(directory));
+}
+
+
+TEST(GpuCheckpointTest, RejectsSymlinkAndFifoCheckpointFiles)
+{
+  const std::string directory = scratchContainerDirectory();
+  const std::string targetFile = path::join(directory, "real.json");
+  ASSERT_SOME(os::write(
+      targetFile,
+      "{\"resource\": \"gpus\", \"claim\": 1.0, "
+      "\"device_uuids\": [\"GPU-a\"], \"whole\": true}"));
+
+  const std::string checkpointPath =
+    medios::modules::gpu::allocationCheckpointPath(directory);
+
+  // A symlink at `gpu_allocation.checkpoint` must be refused via O_NOFOLLOW.
+  ASSERT_EQ(0, ::symlink(targetFile.c_str(), checkpointPath.c_str()));
+  EXPECT_ERROR(medios::modules::gpu::readAllocationCheckpoint(directory));
+  ASSERT_SOME(os::rm(checkpointPath));
+
+  // A named pipe (FIFO) at `gpu_allocation.checkpoint` must fail immediately
+  // without blocking the node recovery thread.
+  ASSERT_EQ(0, ::mkfifo(checkpointPath.c_str(), S_IRUSR | S_IWUSR));
+  EXPECT_ERROR(medios::modules::gpu::readAllocationCheckpoint(directory));
+  ASSERT_SOME(os::rm(checkpointPath));
+
+  // Normal checkpoint writes use mode 0600 (`S_IRUSR | S_IWUSR`).
+  ASSERT_SOME(medios::modules::gpu::writeAllocationCheckpoint(
+      directory, AllocationCheckpoint{"gpus", 1.0, {"GPU-a"}, true}));
+  struct stat st;
+  ASSERT_EQ(0, ::lstat(checkpointPath.c_str(), &st));
+  EXPECT_EQ(static_cast<mode_t>(S_IRUSR | S_IWUSR), st.st_mode & 0777);
+
+  // Legacy sandbox checkpoint detection reports true when a daemon-owned
+  // checkpoint file is present and false once removed.
+  EXPECT_SOME_EQ(
+      true,
+      medios::modules::gpu::hasDaemonOwnedLegacyCheckpoint(directory));
+  ASSERT_SOME(medios::modules::gpu::removeAllocationCheckpoint(directory));
+  EXPECT_SOME_EQ(
+      false,
+      medios::modules::gpu::hasDaemonOwnedLegacyCheckpoint(directory));
+}
+
+
+TEST(GpuCheckpointTest, BoundsContainerCheckpointKeyAndRequiresPrivateRoot)
+{
+  // FIPS 180-4 SHA-256 empty-input sanity check.
+  EXPECT_EQ(
+      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      medios::modules::gpu::containerCheckpointKeyHex(""));
+
+  // Maximum valid 242-character container IDs hash to fixed 64-byte directory
+  // names (strictly below Linux NAME_MAX = 255) without collisions.
+  ContainerID longIdA;
+  longIdA.set_value(std::string(242, 'a'));
+  ContainerID longIdB;
+  longIdB.set_value(std::string(241, 'a') + "b");
+
+  const std::string keyA =
+    medios::modules::gpu::containerCheckpointKeyHex(
+        longIdA.SerializeAsString());
+  const std::string keyB =
+    medios::modules::gpu::containerCheckpointKeyHex(
+        longIdB.SerializeAsString());
+
+  EXPECT_EQ(64u, keyA.size());
+  EXPECT_EQ(64u, keyB.size());
+  EXPECT_NE(keyA, keyB);
+
+  // Two nodes on the same host with distinct `--work_dir` container sandboxes
+  // produce disjoint 64-character checkpoint keys even when standalone
+  // `LAUNCH_CONTAINER` specifies the exact same `ContainerID`.
+  const std::string nodeASandbox = path::join(os::getcwd(), "node-a", "c-same");
+  const std::string nodeBSandbox = path::join(os::getcwd(), "node-b", "c-same");
+  ASSERT_SOME(os::mkdir(nodeASandbox));
+  ASSERT_SOME(os::mkdir(nodeBSandbox));
+
+  ContainerID sharedStandaloneId;
+  sharedStandaloneId.set_value("shared-standalone-id");
+  const std::string nodeAKey =
+    medios::modules::gpu::containerCheckpointKeyHex(
+        sharedStandaloneId.SerializeAsString(),
+        nodeASandbox);
+  const std::string nodeBKey =
+    medios::modules::gpu::containerCheckpointKeyHex(
+        sharedStandaloneId.SerializeAsString(),
+        nodeBSandbox);
+  EXPECT_EQ(64u, nodeAKey.size());
+  EXPECT_EQ(64u, nodeBKey.size());
+  EXPECT_NE(nodeAKey, nodeBKey);
+  EXPECT_EQ(
+      nodeAKey,
+      medios::modules::gpu::containerCheckpointKeyHex(
+          sharedStandaloneId.SerializeAsString(),
+          nodeASandbox));
+
+  const std::string root = scratchContainerDirectory();
+  const std::string longContainerDir = path::join(root, keyA);
+  ASSERT_SOME(os::mkdir(longContainerDir));
+  ASSERT_SOME(medios::modules::gpu::writeAllocationCheckpoint(
+      longContainerDir,
+      AllocationCheckpoint{"gpus", 1.0, {"GPU-long"}, true}));
+  Try<Option<AllocationCheckpoint>> roundTrip =
+    medios::modules::gpu::readAllocationCheckpoint(longContainerDir);
+  ASSERT_SOME(roundTrip);
+  ASSERT_SOME(roundTrip.get());
+  EXPECT_EQ(std::vector<std::string>({"GPU-long"}), roundTrip.get()->deviceUuids);
+
+  // Explicit `checkpoint_dir` parameter wins unconditionally.
+  const std::string explicitDir = path::join(root, "custom-checkpoints");
+  EXPECT_SOME_EQ(
+      explicitDir,
+      medios::modules::gpu::resolveGpuCheckpointRoot(explicitDir));
+  EXPECT_ERROR(
+      medios::modules::gpu::resolveGpuCheckpointRoot(std::string("   ")));
+
+  if (::geteuid() != 0) {
+    const Option<std::string> prevXdg = os::getenv("XDG_RUNTIME_DIR");
+    const Option<std::string> prevHome = os::getenv("HOME");
+
+    struct EnvRestore
+    {
+      Option<std::string> xdg;
+      Option<std::string> home;
+      ~EnvRestore()
+      {
+        if (xdg.isSome()) {
+          os::setenv("XDG_RUNTIME_DIR", xdg.get());
+        } else {
+          os::unsetenv("XDG_RUNTIME_DIR");
+        }
+        if (home.isSome()) {
+          os::setenv("HOME", home.get());
+        } else {
+          os::unsetenv("HOME");
+        }
+      }
+    } envRestore{prevXdg, prevHome};
+
+    const std::string privateXdg = path::join(root, "xdg-private");
+    const std::string sharedDir = path::join(root, "shared-world-writable");
+    ASSERT_SOME(os::mkdir(privateXdg));
+    ASSERT_SOME(os::mkdir(sharedDir));
+    ASSERT_EQ(0, ::chmod(privateXdg.c_str(), S_IRWXU));
+    ASSERT_EQ(0, ::chmod(sharedDir.c_str(), 0777));
+
+    // A private 0700 XDG_RUNTIME_DIR owned by the daemon UID is accepted.
+    os::setenv("XDG_RUNTIME_DIR", privateXdg);
+    os::setenv("HOME", sharedDir);
+    EXPECT_SOME_EQ(
+        path::join(privateXdg, "medios", "gpu-checkpoints"),
+        medios::modules::gpu::resolveGpuCheckpointRoot(None()));
+
+    // When both XDG_RUNTIME_DIR and HOME are shared/world-writable (or unset),
+    // the module refuses to fall back to shared temporary storage (`/tmp`).
+    os::setenv("XDG_RUNTIME_DIR", sharedDir);
+    os::setenv("HOME", sharedDir);
+    EXPECT_ERROR(medios::modules::gpu::resolveGpuCheckpointRoot(None()));
+  }
 }
 
 

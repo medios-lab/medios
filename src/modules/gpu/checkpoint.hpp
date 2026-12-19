@@ -75,6 +75,34 @@ Try<Option<AllocationCheckpoint>> readAllocationCheckpoint(
 // one.
 Try<Nothing> removeAllocationCheckpoint(const std::string& containerDirectory);
 
+
+// Detects whether a daemon-owned legacy checkpoint file exists directly inside
+// a container's sandbox directory from a pre-relocation node binary, so
+// recover() can refuse silent GPU double-allocation across an undrained
+// upgrade without letting an unprivileged switched-UID task plant a dummy file
+// to block node recovery.
+Try<bool> hasDaemonOwnedLegacyCheckpoint(
+    const std::string& legacySandboxDirectory);
+
+
+// Derives a fixed-width 64-character lowercase SHA-256 hex directory key from
+// `(containerDirectory, serializedContainerId)` so arbitrarily long or nested
+// container IDs never exceed filesystem `NAME_MAX` (255), and two node
+// instances on the same host with distinct `--work_dir` sandboxes never collide
+// even when standalone containers use identical `ContainerID`s.
+std::string containerCheckpointKeyHex(
+    const std::string& serializedContainerId,
+    const std::string& containerDirectory = "");
+
+
+// Resolves the root directory used to store per-container GPU allocation
+// checkpoints. Prefers an explicit `checkpoint_dir` module parameter, then a
+// non-world-writable `/var/run` or `/run` directory (when running as root),
+// then a private `0700` `XDG_RUNTIME_DIR` or non-group/world-writable `HOME`
+// owned by the daemon UID, and refuses shared temporary storage (`/tmp`).
+Try<std::string> resolveGpuCheckpointRoot(
+    const Option<std::string>& explicitCheckpointDir);
+
 } // namespace gpu {
 } // namespace modules {
 } // namespace medios {

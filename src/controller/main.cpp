@@ -239,9 +239,10 @@ int main(int argc, char** argv)
                        << "`main()` was not the function's first invocation";
   }
 
-  spawn(new VersionProcess(), true);
-
-  // Initialize firewall rules.
+  // Install configured firewall rules immediately after `process::initialize()`
+  // so built-in libprocess endpoints are protected during startup work;
+  // `DisabledEndpointsFirewallRule` resolves actor aliases dynamically as
+  // `Files` and `Controller` spawn.
   if (flags.firewall_rules.isSome()) {
     vector<Owned<FirewallRule>> rules;
 
@@ -259,6 +260,8 @@ int main(int argc, char** argv)
 
     process::firewall::install(std::move(rules));
   }
+
+  spawn(new VersionProcess(), true);
 
   // Initialize modules.
   if (flags.modules.isSome() && flags.modulesDir.isSome()) {
@@ -340,45 +343,6 @@ int main(int argc, char** argv)
 
   CHECK_NOTNULL(storage);
 
-  medios::state::State* state = new medios::state::State(storage);
-  Registrar* registrar =
-    new Registrar(flags, state, READONLY_HTTP_AUTHENTICATION_REALM);
-
-  ControllerContender* contender;
-  ControllerDetector* detector;
-
-  if (flags.etcd.isSome() &&
-      (flags.controller_contender.isSome() ||
-       flags.controller_detector.isSome())) {
-    EXIT(EXIT_FAILURE)
-      << "'--etcd' is mutually exclusive with"
-      << " '--controller_contender'/'--controller_detector'";
-  }
-
-  Try<ControllerContender*> contender_ = ControllerContender::create(
-      flags.etcd,
-      flags.controller_contender,
-      None());
-
-  if (contender_.isError()) {
-    EXIT(EXIT_FAILURE)
-      << "Failed to create a controller contender: " << contender_.error();
-  }
-
-  contender = contender_.get();
-
-  Try<ControllerDetector*> detector_ = ControllerDetector::create(
-      flags.etcd,
-      flags.controller_detector,
-      None());
-
-  if (detector_.isError()) {
-    EXIT(EXIT_FAILURE)
-      << "Failed to create a controller detector: " << detector_.error();
-  }
-
-  detector = detector_.get();
-
   Option<Authorizer*> authorizer_ = None();
 
   auto authorizerNames = strings::split(flags.authorizers, ",");
@@ -422,6 +386,48 @@ int main(int argc, char** argv)
     process::http::authorization::setCallbacks(
         medios::authorization::createAuthorizationCallbacks(authorizer_.get()));
   }
+
+  medios::state::State* state = new medios::state::State(storage);
+  Registrar* registrar = new Registrar(
+      flags,
+      state,
+      READONLY_HTTP_AUTHENTICATION_REALM,
+      authorizer_);
+
+  ControllerContender* contender;
+  ControllerDetector* detector;
+
+  if (flags.etcd.isSome() &&
+      (flags.controller_contender.isSome() ||
+       flags.controller_detector.isSome())) {
+    EXIT(EXIT_FAILURE)
+      << "'--etcd' is mutually exclusive with"
+      << " '--controller_contender'/'--controller_detector'";
+  }
+
+  Try<ControllerContender*> contender_ = ControllerContender::create(
+      flags.etcd,
+      flags.controller_contender,
+      None());
+
+  if (contender_.isError()) {
+    EXIT(EXIT_FAILURE)
+      << "Failed to create a controller contender: " << contender_.error();
+  }
+
+  contender = contender_.get();
+
+  Try<ControllerDetector*> detector_ = ControllerDetector::create(
+      flags.etcd,
+      flags.controller_detector,
+      None());
+
+  if (detector_.isError()) {
+    EXIT(EXIT_FAILURE)
+      << "Failed to create a controller detector: " << detector_.error();
+  }
+
+  detector = detector_.get();
 
   Files files(READONLY_HTTP_AUTHENTICATION_REALM, authorizer_);
 
@@ -481,6 +487,7 @@ int main(int argc, char** argv)
   }
 
   process::spawn(controller);
+
   process::wait(controller->self());
 
   delete controller;
