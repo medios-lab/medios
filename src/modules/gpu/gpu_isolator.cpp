@@ -66,8 +66,17 @@
 #include "modules/gpu/volume.hpp"
 
 #include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <cstdio>
+
+#include <stout/os/access.hpp>
 #include <stout/os/mkdir.hpp>
+#include <stout/os/rmdir.hpp>
+#include <stout/os/strerror.hpp>
+#include <stout/os/temp.hpp>
 #include <stout/path.hpp>
 
 #include "common/protobuf_utils.hpp"
@@ -98,6 +107,72 @@ constexpr char ASSIGN_MODULE[] = "com_medioslab_medios_gpu_assign";
 constexpr char DEVICES_MODULE[] = "com_medioslab_medios_gpu_devices";
 
 #ifdef __linux__
+static Try<std::string> ensurePrivateCheckpointDir(
+    const std::string& checkpointRoot,
+    const ContainerID& containerId,
+    const std::string& containerDirectory)
+{
+  Try<Nothing> rootCreated = os::mkdir(checkpointRoot);
+  if (rootCreated.isError()) {
+    return Error(
+        "Failed to create GPU checkpoint root '" + checkpointRoot + "': " +
+        rootCreated.error());
+  }
+
+  struct stat st;
+  if (::lstat(checkpointRoot.c_str(), &st) != 0) {
+    return Error(
+        "Failed to stat GPU checkpoint root '" + checkpointRoot + "': " +
+        os::strerror(errno));
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    return Error(
+        "GPU checkpoint root '" + checkpointRoot + "' is not a directory");
+  }
+  if (st.st_uid != ::geteuid()) {
+    return Error(
+        "GPU checkpoint root '" + checkpointRoot +
+        "' is not owned by the node daemon user");
+  }
+  (void)::chmod(checkpointRoot.c_str(), S_IRWXU);
+
+  const std::string containerDir = path::join(
+      checkpointRoot,
+      medios::modules::gpu::containerCheckpointKeyHex(
+          containerId.SerializeAsString(),
+          containerDirectory));
+
+  Try<Nothing> created = os::mkdir(containerDir);
+  if (created.isError()) {
+    return Error(
+        "Failed to create GPU checkpoint directory '" + containerDir + "': " +
+        created.error());
+  }
+  if (::lstat(containerDir.c_str(), &st) != 0 ||
+      !S_ISDIR(st.st_mode) ||
+      st.st_uid != ::geteuid()) {
+    return Error(
+        "GPU checkpoint directory '" + containerDir +
+        "' is not a daemon-owned directory");
+  }
+  (void)::chmod(containerDir.c_str(), S_IRWXU);
+  return containerDir;
+}
+
+
+static std::string containerCheckpointDirPath(
+    const std::string& checkpointRoot,
+    const ContainerID& containerId,
+    const std::string& containerDirectory)
+{
+  return path::join(
+      checkpointRoot,
+      medios::modules::gpu::containerCheckpointKeyHex(
+          containerId.SerializeAsString(),
+          containerDirectory));
+}
+
+
 // The amount of a named scalar in a claim, if any. Core no longer knows the
 // GPU resource names; the module does (FAC3-0028).
 static Option<double> scalar(const Resources& resources, const std::string& name)
@@ -143,8 +218,11 @@ public:
   // declaring something else are the same code with a different units file.
   GpuAssignIsolator(
       const std::map<std::string, medios::modules::gpu::UnitSet>& _units,
-      const Option<medios::internal::node::NvidiaVolume>& _volume)
-    : units(_units), volume(_volume) {}
+      const Option<medios::internal::node::NvidiaVolume>& _volume,
+      const std::string& _checkpointRoot)
+    : units(_units),
+      volume(_volume),
+      checkpointRoot(_checkpointRoot) {}
 
   // Containers that outlived the node process. The module keeps what it
   // assigned in memory and checkpoints it under each container's own
@@ -168,8 +246,13 @@ public:
       const std::string key = state.container_id().SerializeAsString();
       recovered.insert(key);
 
+      const std::string checkpointDir = containerCheckpointDirPath(
+          checkpointRoot,
+          state.container_id(),
+          state.directory());
+
       Try<Option<medios::modules::gpu::AllocationCheckpoint>> checkpoint =
-        medios::modules::gpu::readAllocationCheckpoint(state.directory());
+        medios::modules::gpu::readAllocationCheckpoint(checkpointDir);
 
       if (checkpoint.isError()) {
         return process::Failure(
@@ -179,10 +262,27 @@ public:
             "without guessing which devices it holds");
       }
 
-      // No checkpoint means the container was never assigned a GPU claim --
-      // declined at prepare, or a non-GPU container on a GPU node -- and
-      // there is nothing for this module to rebuild for it.
+      // No checkpoint in the private runtime directory: verify the container
+      // does not carry a daemon-owned legacy checkpoint in its sandbox from an
+      // undrained pre-upgrade node before treating it as a non-GPU container.
       if (checkpoint->isNone()) {
+        Try<bool> legacy =
+          medios::modules::gpu::hasDaemonOwnedLegacyCheckpoint(
+              state.directory());
+        if (legacy.isError()) {
+          return process::Failure(
+              "GPU module: could not inspect legacy checkpoint for recovered "
+              "container " + stringify(state.container_id()) + ": " +
+              legacy.error());
+        }
+        if (*legacy) {
+          return process::Failure(
+              "GPU module: recovered container " +
+              stringify(state.container_id()) + " has a legacy sandbox GPU "
+              "checkpoint in '" + state.directory() + "' but none in '" +
+              checkpointDir + "'; drain running GPU containers before "
+              "upgrading across checkpoint directory relocation");
+        }
         continue;
       }
 
@@ -213,7 +313,7 @@ public:
       }
 
       allocations[key] = Allocation{
-          saved.resource, saved.claim, *devices, saved.whole, state.directory()};
+          saved.resource, saved.claim, *devices, saved.whole, checkpointDir};
 
       // Only a whole-device assignment is bound; a seat assignment was never
       // bound in the first place (see prepare()), so rebuilding it here would
@@ -301,8 +401,26 @@ public:
       // record of them leaves them held for the lifetime of the node, and a
       // node that has done that to every device refuses GPU work while
       // nvidia-smi shows an idle GPU.
+      Try<std::string> checkpointDir = ensurePrivateCheckpointDir(
+          checkpointRoot,
+          containerId,
+          containerConfig.directory());
+
+      const std::string recordedDir = checkpointDir.isSome()
+        ? checkpointDir.get()
+        : containerCheckpointDirPath(
+              checkpointRoot,
+              containerId,
+              containerConfig.directory());
+
       allocations[containerId.SerializeAsString()] = Allocation{
-          resource, amount, granted, placed->whole, containerConfig.directory()};
+          resource, amount, granted, placed->whole, recordedDir};
+
+      if (checkpointDir.isError()) {
+        return process::Failure(
+            "GPU module: could not prepare private checkpoint directory: " +
+            checkpointDir.error());
+      }
 
       // Checkpointed before returning, for two readers. A restart between
       // here and cleanup() must find the same assignment, or the next
@@ -316,7 +434,7 @@ public:
       }
 
       Try<Nothing> checkpointed = medios::modules::gpu::writeAllocationCheckpoint(
-          containerConfig.directory(),
+          checkpointDir.get(),
           medios::modules::gpu::AllocationCheckpoint{
               resource, amount, uuids, placed->whole});
 
@@ -551,6 +669,8 @@ public:
       LOG(WARNING) << "GPU module: could not remove the allocation "
                    << "checkpoint for container " << containerId << ": "
                    << removed.error();
+    } else if (os::exists(it->second.directory)) {
+      (void)os::rmdir(it->second.directory);
     }
 
     allocations.erase(it);
@@ -680,6 +800,7 @@ private:
 
   // Serialised ids of containers recovered from a previous node process.
   hashset<std::string> recovered;
+  const std::string checkpointRoot;
 };
 
 
@@ -695,9 +816,11 @@ private:
 class GpuDevicesIsolator : public Isolator
 {
 public:
-  explicit GpuDevicesIsolator(
-      const std::map<std::string, medios::modules::gpu::UnitSet>& _units)
-    : units(_units) {}
+  GpuDevicesIsolator(
+      const std::map<std::string, medios::modules::gpu::UnitSet>& _units,
+      const std::string& _checkpointRoot)
+    : units(_units),
+      checkpointRoot(_checkpointRoot) {}
 
   process::Future<Option<ContainerLaunchInfo>> prepare(
       const ContainerID& containerId,
@@ -710,7 +833,10 @@ public:
     // CUDA_VISIBLE_DEVICES naming a device it is not allowed to open.
     Try<Option<medios::modules::gpu::AllocationCheckpoint>> checkpoint =
       medios::modules::gpu::readAllocationCheckpoint(
-          containerConfig.directory());
+          containerCheckpointDirPath(
+              checkpointRoot,
+              containerId,
+              containerConfig.directory()));
 
     if (checkpoint.isError()) {
       return process::Failure(
@@ -795,6 +921,7 @@ private:
   }
 
   const std::map<std::string, medios::modules::gpu::UnitSet> units;
+  const std::string checkpointRoot;
 };
 #else
 // Elsewhere: load, discover, deliver nothing.
@@ -821,6 +948,7 @@ struct LoadedUnits
 {
   std::vector<medios::modules::gpu::Device> discovered;
   std::map<std::string, medios::modules::gpu::UnitSet> byResource;
+  Option<std::string> checkpointDir;
 };
 
 
@@ -834,9 +962,12 @@ static Option<LoadedUnits> loadUnits(
   // driver reports is how a node ends up offering hardware the operator did
   // not mean to give it.
   Option<std::string> path;
+  Option<std::string> checkpointDir;
   for (int i = 0; i < parameters.parameter_size(); i++) {
     if (parameters.parameter(i).key() == "units") {
       path = parameters.parameter(i).value();
+    } else if (parameters.parameter(i).key() == "checkpoint_dir") {
+      checkpointDir = parameters.parameter(i).value();
     }
   }
 
@@ -897,6 +1028,7 @@ static Option<LoadedUnits> loadUnits(
 
   LoadedUnits loaded;
   loaded.discovered = *discovered;
+  loaded.checkpointDir = checkpointDir;
 
   foreach (const medios::modules::gpu::UnitSet& unit, *units) {
     loaded.byResource.emplace(unit.resource, unit);
@@ -922,6 +1054,13 @@ static Isolator* createAssign(const Parameters& parameters)
   }
 
 #ifdef __linux__
+  Try<std::string> checkpointRoot =
+    medios::modules::gpu::resolveGpuCheckpointRoot(loaded->checkpointDir);
+  if (checkpointRoot.isError()) {
+    LOG(ERROR) << mediosgpu::ASSIGN_MODULE << ": " << checkpointRoot.error();
+    return nullptr;
+  }
+
   // The driver volume holds the libraries a container with its own image
   // needs. Its absence is logged and does not refuse the load: assignment
   // does not depend on it, and a container without its own rootfs uses the
@@ -939,7 +1078,10 @@ static Isolator* createAssign(const Parameters& parameters)
     volume = *created;
   }
 
-  return new mediosgpu::GpuAssignIsolator(loaded->byResource, volume);
+  return new mediosgpu::GpuAssignIsolator(
+      loaded->byResource,
+      volume,
+      checkpointRoot.get());
 #else
   return new mediosgpu::GpuAssignIsolator(loaded->discovered);
 #endif // __linux__
@@ -960,7 +1102,16 @@ static Isolator* createDevices(const Parameters& parameters)
   }
 
 #ifdef __linux__
-  return new mediosgpu::GpuDevicesIsolator(loaded->byResource);
+  Try<std::string> checkpointRoot =
+    medios::modules::gpu::resolveGpuCheckpointRoot(loaded->checkpointDir);
+  if (checkpointRoot.isError()) {
+    LOG(ERROR) << mediosgpu::DEVICES_MODULE << ": " << checkpointRoot.error();
+    return nullptr;
+  }
+
+  return new mediosgpu::GpuDevicesIsolator(
+      loaded->byResource,
+      checkpointRoot.get());
 #else
   return new mediosgpu::GpuDevicesIsolator(loaded->discovered);
 #endif // __linux__

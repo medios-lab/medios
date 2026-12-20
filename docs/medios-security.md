@@ -120,6 +120,7 @@ This document defines the **three supported deployment modes**, provides the con
        --disallow_sharing_node_ipc_namespace=true \
        --seccomp_config_dir=/etc/medios/seccomp \
        --seccomp_profile_name=default.json \
+       --disallow_seccomp_unconfined=true \
        --effective_capabilities='{"capabilities":[]}' \
        --bounding_capabilities='{"capabilities":[]}' \
        --fetcher_allow_local_uris=false \
@@ -220,7 +221,7 @@ The table below maps the ten deployment-posture findings from the security revie
   "get_endpoints": [
     {
       "principals": { "values": ["operator:admin", "team:cue"] },
-      "paths": { "values": ["/metrics/snapshot", "/containers", "/monitor/statistics", "/stores/tables"] }
+      "paths": { "values": ["/__processes__", "/registrar/registry", "/metrics/snapshot", "/containers", "/monitor/statistics", "/stores/tables"] }
     }
   ]
 }

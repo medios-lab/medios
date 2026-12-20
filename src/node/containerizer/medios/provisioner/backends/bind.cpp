@@ -123,19 +123,32 @@ Future<Option<std::vector<Path>>> BindBackendProcess::provision(
     return Failure("Failed to create container rootfs at " + rootfs);
   }
 
-  // TODO(xujyan): Use MS_REC? Does any provisioner use mounts within
-  // its image store in a single layer?
+  // Linux ignores MS_RDONLY on an initial bind mount; bind first and then
+  // remount read-only so shared cached base layers cannot be mutated.
   Try<Nothing> mount = fs::mount(
       layers.front(),
       rootfs,
       None(),
-      MS_BIND | MS_RDONLY,
+      MS_BIND,
       nullptr);
 
   if (mount.isError()) {
     return Failure(
         "Failed to bind mount rootfs '" + layers.front() +
         "' to '" + rootfs + "': " + mount.error());
+  }
+
+  mount = fs::mount(
+      None(),
+      rootfs,
+      None(),
+      MS_BIND | MS_REMOUNT | MS_RDONLY,
+      nullptr);
+
+  if (mount.isError()) {
+    return Failure(
+        "Failed to remount rootfs '" + rootfs +
+        "' read-only: " + mount.error());
   }
 
   // Mark the mount as shared+slave.

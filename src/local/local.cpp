@@ -232,12 +232,6 @@ PID<Controller> launch(const Flags& flags, Allocator* _allocator)
 
     CHECK_NOTNULL(storage);
 
-    state = new medios::state::protobuf::State(storage);
-    registrar = new Registrar(
-        controllerFlags,
-        state,
-        controller::READONLY_HTTP_AUTHENTICATION_REALM);
-
     contender = new StandaloneControllerContender();
     detector = new StandaloneControllerDetector();
 
@@ -274,6 +268,13 @@ PID<Controller> launch(const Flags& flags, Allocator* _allocator)
     } else if (authorizer.isSome()) {
       authorizer_ = authorizer.get();
     }
+
+    state = new medios::state::protobuf::State(storage);
+    registrar = new Registrar(
+        controllerFlags,
+        state,
+        controller::READONLY_HTTP_AUTHENTICATION_REALM,
+        authorizer_);
 
     Option<shared_ptr<RateLimiter>> nodeRemovalLimiter = None();
     if (controllerFlags.node_removal_rate_limit.isSome()) {

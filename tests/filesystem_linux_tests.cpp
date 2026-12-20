@@ -52,9 +52,15 @@
 #ifdef __linux__
 #include <sched.h>
 #include <sys/mount.h>
+#include <unistd.h>
+
+#include <process/shared.hpp>
 
 #include "node/containerizer/medios/containerizer.hpp"
 #include "node/containerizer/medios/isolators/filesystem/linux.hpp"
+#include "node/containerizer/medios/isolators/volume/image.hpp"
+#include "node/containerizer/medios/provisioner/backends/bind.hpp"
+#include "node/containerizer/medios/provisioner/provisioner.hpp"
 
 #include "tests/containerizer/docker_archive.hpp"
 #endif
@@ -1057,6 +1063,7 @@ TEST_F(MediosTest, ARefusedStoreVolumeOnACommandCarriesTheIsolatorsSentence)
 
   node::Flags flags = CreateNodeFlags();
   flags.isolation = "filesystem/linux";
+  flags.launcher = "linux";
   flags.stores = storesFile;
 
   Owned<ControllerDetector> detector = controller.get()->createDetector();
@@ -1467,6 +1474,157 @@ TEST_F(LinuxFilesystemStoreLaunchTest, ROOT_AFetchedFileAtTheTargetFailsTheTask)
 
   driver.stop();
   driver.join();
+}
+
+
+namespace {
+
+class StubVolumeProvisioner : public node::Provisioner
+{
+public:
+  explicit StubVolumeProvisioner(const string& _sourceRootfs)
+    : sourceRootfs(_sourceRootfs) {}
+
+  Future<node::ProvisionInfo> provision(
+      const ContainerID&,
+      const Image&) const override
+  {
+    return node::ProvisionInfo{sourceRootfs, None(), None()};
+  }
+
+private:
+  const string sourceRootfs;
+};
+
+} // namespace {
+
+
+TEST_F(
+    LinuxFilesystemIsolatorTest,
+    VolumeImageIsolatorConfinesTargetsAndRemountsReadOnly)
+{
+  const string containerRootfs = path::join(os::getcwd(), "vol-rootfs");
+  const string sandboxDir = path::join(os::getcwd(), "vol-sandbox");
+  const string provisionedSource = path::join(os::getcwd(), "vol-source");
+  const string outsideDir = path::join(os::getcwd(), "vol-outside");
+  ASSERT_SOME(os::mkdir(containerRootfs));
+  ASSERT_SOME(os::mkdir(sandboxDir));
+  ASSERT_SOME(os::mkdir(provisionedSource));
+  ASSERT_SOME(os::mkdir(outsideDir));
+
+  ASSERT_EQ(
+      0,
+      ::symlink(
+          outsideDir.c_str(),
+          path::join(containerRootfs, "escape_link").c_str()));
+
+  node::Flags flags;
+  flags.sandbox_directory = "/mnt/medios/sandbox";
+
+  process::Shared<node::Provisioner> provisioner(
+      new StubVolumeProvisioner(provisionedSource));
+  Try<Isolator*> created =
+    node::VolumeImageIsolatorProcess::create(flags, provisioner);
+  ASSERT_SOME(created);
+  Owned<Isolator> isolator(created.get());
+
+  auto makeImageVolumeConfig = [&](const string& containerPath,
+                                   Volume::Mode mode) {
+    ContainerConfig config;
+    config.set_directory(sandboxDir);
+    config.set_rootfs(containerRootfs);
+    config.mutable_command_info()->set_value("true");
+    ContainerInfo* info = config.mutable_container_info();
+    info->set_type(ContainerInfo::MEDIOS);
+    Volume* volume = info->add_volumes();
+    volume->set_container_path(containerPath);
+    volume->set_mode(mode);
+    volume->mutable_image()->set_type(Image::DOCKER);
+    volume->mutable_image()->mutable_docker()->set_name("stub:latest");
+    return config;
+  };
+
+  ContainerID id;
+  id.set_value("vol-image-test");
+
+  // 1. Relative and absolute `..` traversal paths are rejected.
+  AWAIT_FAILED(isolator->prepare(
+      id, makeImageVolumeConfig("../escape", Volume::RO)));
+  AWAIT_FAILED(isolator->prepare(
+      id, makeImageVolumeConfig("/../../escape", Volume::RO)));
+
+  // 2. Symlink inside `rootfs` pointing outside `rootfs` is rejected before
+  //    creating subdirectories outside `rootfs`.
+  AWAIT_FAILED(isolator->prepare(
+      id, makeImageVolumeConfig("/escape_link/sub", Volume::RO)));
+  EXPECT_FALSE(os::exists(path::join(outsideDir, "sub")));
+
+  // 3. Valid confined read-only target succeeds and emits two-step MS_BIND
+  //    followed by MS_BIND | MS_REMOUNT | MS_RDONLY.
+  Future<Option<ContainerLaunchInfo>> prepared = isolator->prepare(
+      id, makeImageVolumeConfig("/data/vol", Volume::RO));
+  AWAIT_READY(prepared);
+  ASSERT_SOME(prepared.get());
+  ASSERT_EQ(2, prepared->get().mounts_size());
+  EXPECT_EQ(provisionedSource, prepared->get().mounts(0).source());
+  EXPECT_EQ(
+      path::join(containerRootfs, "/data/vol"),
+      prepared->get().mounts(0).target());
+  EXPECT_EQ(
+      static_cast<unsigned long>(MS_BIND),
+      static_cast<unsigned long>(prepared->get().mounts(0).flags()));
+  EXPECT_EQ(
+      static_cast<unsigned long>(MS_BIND | MS_REMOUNT | MS_RDONLY),
+      static_cast<unsigned long>(prepared->get().mounts(1).flags()));
+}
+
+
+TEST_F(
+    LinuxFilesystemIsolatorTest,
+    ROOT_BindBackendProvisionsReadOnlyAndDestroys)
+{
+  const string layerDir = path::join(os::getcwd(), "bind-layer");
+  const string rootfsDir = path::join(os::getcwd(), "bind-rootfs");
+  const string backendDir = path::join(os::getcwd(), "bind-backend");
+  ASSERT_SOME(os::mkdir(layerDir));
+  ASSERT_SOME(os::mkdir(backendDir));
+  ASSERT_SOME(os::write(path::join(layerDir, "immutable.txt"), "original"));
+
+  node::Flags flags;
+  Try<Owned<node::Backend>> created = node::BindBackend::create(flags);
+  ASSERT_SOME(created);
+  Owned<node::Backend> backend = created.get();
+
+  AWAIT_READY(backend->provision({layerDir}, rootfsDir, backendDir));
+
+  struct UnmountGuard
+  {
+    node::Backend* backend;
+    string rootfsDir;
+    string backendDir;
+    bool destroyed = false;
+    ~UnmountGuard()
+    {
+      if (!destroyed && backend != nullptr) {
+        backend->destroy(rootfsDir, backendDir).await();
+      }
+    }
+  } unmountGuard{backend.get(), rootfsDir, backendDir, false};
+
+  EXPECT_SOME_EQ("original", os::read(path::join(rootfsDir, "immutable.txt")));
+
+  // Provisioned bind rootfs must reject writes (`EROFS`) without mutating the
+  // shared cached base layer.
+  EXPECT_ERROR(os::write(path::join(rootfsDir, "immutable.txt"), "mutated"));
+  EXPECT_ERROR(os::write(path::join(rootfsDir, "injected.txt"), "injected"));
+  EXPECT_SOME_EQ("original", os::read(path::join(layerDir, "immutable.txt")));
+  EXPECT_FALSE(os::exists(path::join(layerDir, "injected.txt")));
+
+  AWAIT_EXPECT_TRUE(backend->destroy(rootfsDir, backendDir));
+  unmountGuard.destroyed = true;
+
+  EXPECT_FALSE(os::exists(rootfsDir));
+  EXPECT_SOME_EQ("original", os::read(path::join(layerDir, "immutable.txt")));
 }
 
 #endif // __linux__

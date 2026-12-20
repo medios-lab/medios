@@ -440,12 +440,40 @@ TEST_F(DockerSpecTest, RejectsPathTraversalInV1ImageManifestId)
 {
   EXPECT_ERROR(spec::v1::parse(R"~({"id": "../../etc/pwn"})~"));
   EXPECT_ERROR(spec::v1::parse(R"~({"id": ""})~"));
-  EXPECT_ERROR(spec::v1::parse(R"~({"architecture": "amd64"})~"));
+  EXPECT_SOME(spec::v1::parse(R"~({"architecture": "amd64"})~"));
   EXPECT_ERROR(spec::v1::parse(
       R"~({"id": "d7057cb02084", "parent": "../escape"})~"));
   EXPECT_ERROR(spec::v1::parse(
       R"~({"id": "d7057cb02084", "container": "a/b"})~"));
   EXPECT_SOME(spec::v1::parse(R"~({"id": "456"})~"));
+
+  // V2 Schema 1 manifests MUST carry a valid hexadecimal 'id' in every
+  // history[].v1Compatibility entry because RegistryPuller uses v1.id() as a
+  // layer directory name.
+  EXPECT_ERROR(spec::v2::parse(R"~({
+    "name": "repo/img",
+    "tag": "latest",
+    "architecture": "amd64",
+    "schemaVersion": 1,
+    "fsLayers": [
+      { "blobSum": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+    ],
+    "history": [
+      { "v1Compatibility": "{\"architecture\": \"amd64\"}" }
+    ]
+  })~"));
+  EXPECT_ERROR(spec::v2::parse(R"~({
+    "name": "repo/img",
+    "tag": "latest",
+    "architecture": "amd64",
+    "schemaVersion": 1,
+    "fsLayers": [
+      { "blobSum": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" }
+    ],
+    "history": [
+      { "v1Compatibility": "{\"id\": \"../../etc/pwn\"}" }
+    ]
+  })~"));
 }
 
 
