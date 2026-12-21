@@ -17,24 +17,48 @@
 #include "controller/detector/standalone.hpp"
 
 #include <set>
+#include <string>
+
+#include <glog/logging.h>
 
 #include <medios/controller/detector.hpp>
 
+#include <process/async.hpp>
 #include <process/defer.hpp>
+#include <process/delay.hpp>
 #include <process/dispatch.hpp>
 #include <process/future.hpp>
 #include <process/id.hpp>
 #include <process/process.hpp>
+
+#include <stout/lambda.hpp>
+#include <stout/net.hpp>
 
 #include "common/protobuf_utils.hpp"
 
 using namespace process;
 
 using std::set;
+using std::string;
 
 namespace medios {
 namespace controller {
 namespace detector {
+
+ControllerResolver defaultControllerResolver()
+{
+  return [](const string& hostname) -> Future<net::IP> {
+    return async([hostname]() { return net::getIP(hostname, AF_INET); })
+      .then([hostname](const Try<net::IP>& ip) -> Future<net::IP> {
+        if (ip.isError()) {
+          return Failure(
+              "Failed to resolve '" + hostname + "': " + ip.error());
+        }
+        return ip.get();
+      });
+  };
+}
+
 
 class StandaloneControllerDetectorProcess
   : public Process<StandaloneControllerDetectorProcess>
@@ -45,6 +69,23 @@ public:
   explicit StandaloneControllerDetectorProcess(const ControllerInfo& _leader)
     : ProcessBase(ID::generate("standalone-controller-detector")),
       leader(_leader) {}
+  StandaloneControllerDetectorProcess(
+      const UPID& _pid,
+      const Duration& _interval,
+      const ControllerResolver& _resolver)
+    : ProcessBase(ID::generate("standalone-controller-detector")),
+      leader(medios::internal::protobuf::createControllerInfo(_pid)),
+      pid(_pid),
+      interval(_interval),
+      resolver(_resolver) {}
+
+  void initialize() override
+  {
+    if (resolver.isSome()) {
+      CHECK_SOME(pid->host);
+      delay(interval, self(), &Self::resolve);
+    }
+  }
 
   ~StandaloneControllerDetectorProcess() override
   {
@@ -81,8 +122,39 @@ private:
     discardPromises(&promises, future);
   }
 
+  void resolve()
+  {
+    resolver.get()(pid->host.get())
+      .onAny(defer(self(), &Self::resolved, lambda::_1));
+  }
+
+  void resolved(const Future<net::IP>& ip)
+  {
+    if (!ip.isReady()) {
+      LOG(WARNING) << "Keeping controller " << pid.get() << ": "
+                   << (ip.isFailed() ? ip.failure() : "lookup discarded");
+    } else if (ip.get() != pid->address.ip) {
+      UPID moved(pid->id, ip.get(), pid->address.port);
+      moved.host = pid->host;
+
+      LOG(INFO) << "Controller name '" << pid->host.get() << "' moved from "
+                << pid->address.ip << " to " << ip.get();
+
+      pid = moved;
+      appoint(medios::internal::protobuf::createControllerInfo(moved));
+    }
+
+    delay(interval, self(), &Self::resolve);
+  }
+
   Option<ControllerInfo> leader; // The appointed controller.
   set<Promise<Option<ControllerInfo>>*> promises;
+
+  // Set only for a controller named by hostname: the address it was last
+  // appointed at, how often to look the name up, and how.
+  Option<UPID> pid;
+  Duration interval;
+  Option<ControllerResolver> resolver;
 };
 
 
@@ -105,6 +177,16 @@ StandaloneControllerDetector::StandaloneControllerDetector(const UPID& leader)
   process = new StandaloneControllerDetectorProcess(
       medios::internal::protobuf::createControllerInfo(leader));
 
+  spawn(process);
+}
+
+
+StandaloneControllerDetector::StandaloneControllerDetector(
+    const UPID& leader,
+    const Duration& interval,
+    const ControllerResolver& resolver)
+{
+  process = new StandaloneControllerDetectorProcess(leader, interval, resolver);
   spawn(process);
 }
 

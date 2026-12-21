@@ -440,6 +440,7 @@ gtest_discover_tests(test_filesystem_posix
 # --- Controller tests (ported from legacy upstream tests, #111) ---
 add_executable(test_controller
   controller_tests.cpp
+  controller_detector_tests.cpp
   controller_stores_tests.cpp
   controller_progress_policy_tests.cpp
   controller_task_observer_tests.cpp

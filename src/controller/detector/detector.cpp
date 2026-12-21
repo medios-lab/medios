@@ -83,6 +83,16 @@ Try<ControllerDetector*> ControllerDetector::create(
     return Error("Failed to parse '" + zk + "'");
   }
 
+  // The UPID parser sets `host` only when the host was not an IP literal.
+  // A name can move to another address when the controller is replaced,
+  // so keep looking it up.
+  if (pid.host.isSome()) {
+    return new StandaloneControllerDetector(
+        pid,
+        DEFAULT_CONTROLLER_RESOLVE_INTERVAL,
+        defaultControllerResolver());
+  }
+
   return new StandaloneControllerDetector(
       internal::protobuf::createControllerInfo(pid));
 }
